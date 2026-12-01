@@ -1,5 +1,5 @@
-//! ScreenReel v1.4.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.4.0.rs
+//! ScreenReel v1.4.1 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.4.1.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,14 @@
 //!
 //! Changelog
 //! ---------
+//! 1.4.1  Audit release. Fixes: Windows cam listing no longer switches the UI thread to MTA
+//!        COM; camera shutdown is bounded (2 s) so Stop can't hang; clicks/keys while paused
+//!        are dropped; short clicks keep their button; clicks/typing on frames skipped by
+//!        speed-ups are folded into the shown frame (rings, auto zoom, compact); failed or
+//!        cancelled ffmpeg runs no longer delete an existing output (.part + rename), child
+//!        always reaped, stderr bounded; spill failures and autosave errors are reported;
+//!        unrecoverable recordings can be dismissed. Perf: needs() is a precomputed bitmap,
+//!        export uses the output->source map, autosave skips unchanged state, leaner recovery.
 //! 1.4.0  Live voice chain while recording (RNNoise-style noise reduction via nnnoiseless,
 //!        voice EQ presets, noise gate, de-esser, opto compressor; also as an offline
 //!        "Voice FX" pass). Auto-duck system audio under the voice. Input events per frame
@@ -92,8 +100,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.4.0";
-const FILE_TAG: &str = "screenreel_v1.4.0";
+const VERSION: &str = "1.4.1";
+const FILE_TAG: &str = "screenreel_v1.4.1";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -463,7 +471,9 @@ mod inp {
             let mask = u16::from(p.mask) as u32;
             let btn = (if mask & 0x100 != 0 { EV_LDOWN } else { 0 } | if mask & 0x400 != 0 { EV_RDOWN } else { 0 }) as u32;
             let mut latch = 0u32;
-            if btn & !prev_btn != 0 { latch |= EV_CLICK as u32; }
+            // v1.4.1 FIX: also latch *which* button went down. A click shorter than one frame was
+            // stored as CLICK with no LDOWN/RDOWN bit, so its ring was drawn in the wrong colour.
+            if btn & !prev_btn != 0 { latch |= EV_CLICK as u32 | (btn & !prev_btn & (EV_LDOWN | EV_RDOWN) as u32); }
             prev_btn = btn;
             for (i, (&now, &was)) in k.keys.iter().zip(prev.iter()).enumerate() {
                 let down = now & !was;
@@ -502,7 +512,9 @@ mod inp {
             // swapped mouse buttons are already resolved by GetAsyncKeyState (logical buttons)
             let btn = (if down(VK_LBUTTON) { EV_LDOWN } else { 0 } | if down(VK_RBUTTON) { EV_RDOWN } else { 0 }) as u32;
             let mut latch = 0u32;
-            if btn & !prev_btn != 0 { latch |= EV_CLICK as u32; }
+            // v1.4.1 FIX: also latch *which* button went down. A click shorter than one frame was
+            // stored as CLICK with no LDOWN/RDOWN bit, so its ring was drawn in the wrong colour.
+            if btn & !prev_btn != 0 { latch |= EV_CLICK as u32 | (btn & !prev_btn & (EV_LDOWN | EV_RDOWN) as u32); }
             prev_btn = btn;
             for vk in 8u16..0xFF {
                 if skip(vk) { continue; }
@@ -1068,10 +1080,16 @@ impl AudioCapture {
             if let Some(w) = spill.as_mut() {
                 let mut bytes = Vec::with_capacity(v.len() * 2);
                 for s in v { bytes.extend_from_slice(&s.to_le_bytes()); }
-                // a full disk must not kill the take: stop spilling, keep recording in memory
-                if w.write_all(&bytes).is_err() { *spill = None; return; }
+                // a full disk must not kill the take: stop spilling, keep recording in memory.
+                // v1.4.1 FIX: say so. v1.4.0 dropped the spill silently, so the user believed
+                // the take was crash-safe when it no longer was.
+                let fail = |e: std::io::Error| {
+                    let mut g = err.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_none() { *g = Some(format!("crash-safety audio spill stopped ({e}); the take continues in memory")); }
+                };
+                if let Err(e) = w.write_all(&bytes) { fail(e); *spill = None; return; }
                 *since += v.len();
-                if *since >= AR as usize * ch as usize { *since = 0; if w.flush().is_err() { *spill = None; } }
+                if *since >= AR as usize * ch as usize { *since = 0; if let Err(e) = w.flush() { fail(e); *spill = None; } }
             }
         };
         for chunk in rx.iter() {
@@ -1242,7 +1260,17 @@ impl Camera {
     fn error(&self) -> Option<String> { self.sh.err.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 }
 impl Drop for Camera {
-    fn drop(&mut self) { self.sh.stop.store(true, Relaxed); if let Some(t) = self.th.take() { let _ = t.join(); } }
+    // v1.4.1 FIX: bounded join. A stalled driver can block V4L2/MF reads (Windows
+    // ReadSample has no timeout), which used to hang Stop/Finalize forever. Wait up to
+    // 2 s, then detach: the thread exits on its own once the read returns.
+    fn drop(&mut self) {
+        self.sh.stop.store(true, Relaxed);
+        if let Some(t) = self.th.take() {
+            let t0 = Instant::now();
+            while !t.is_finished() && t0.elapsed() < Duration::from_secs(2) { thread::sleep(Duration::from_millis(10)); }
+            if t.is_finished() { let _ = t.join(); } else { eprintln!("[cam] capture thread did not stop within 2 s; detached"); }
+        }
+    }
 }
 
 /// Encode a camera frame for storage. Large sensors are halved (PiP never needs > ~960 px).
@@ -1455,12 +1483,15 @@ mod cam {
     }
 
     pub fn list() -> Vec<(String, String)> {
-        unsafe {
+        // v1.4.1 FIX: enumerate on a short-lived worker. v1.4.0 called CoInitializeEx(MTA)
+        // on the UI thread, which pins it to the multithreaded apartment: OLE drag-and-drop
+        // and STA-only shell dialogs then fail (RPC_E_CHANGED_MODE) for the whole session.
+        std::thread::spawn(|| unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() { return vec![]; }
             let _g = MfGuard;
             devices().map(|v| v.into_iter().map(|(n, _)| (n.clone(), n)).collect()).unwrap_or_default()
-        }
+        }).join().unwrap_or_default()
     }
 
     pub fn run(dev: Option<&str>, sh: &CamShared, ready: &Sender<Res<String>>) -> Res<()> {
@@ -1697,7 +1728,13 @@ impl Recorder {
             let mut fails = 0u32;
             while !sh_c.stop.load(Relaxed) {
                 let now = Instant::now();
-                if sh_c.paused.is() { last = now; thread::sleep(Duration::from_millis(10)); continue; }
+                if sh_c.paused.is() {
+                    // v1.4.1 FIX: drop clicks/keys made while paused. v1.4.0 kept them latched,
+                    // so the first frame after Resume showed a click ring / auto-zoom target
+                    // for input that happened off the recording (e.g. clicking Resume itself).
+                    input_sh.latch.store(0, Relaxed);
+                    last = now; thread::sleep(Duration::from_millis(10)); continue;
+                }
                 active += now - last;
                 last = now;
                 let due = (active.as_secs_f64() * fps as f64).floor() as u64 + 1;
@@ -1948,14 +1985,17 @@ fn recover_recording(dir: &Path) -> Res<Project> {
     let read_raw = |name: &str, ch: u16| -> Option<PcmTrack> {
         if ch == 0 { return None; }
         let b = std::fs::read(dir.join(name)).ok()?;
-        let v: Vec<i16> = b.chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])).collect();
-        let whole = v.len() / ch as usize * ch as usize;
-        Some((ch, fit_len(v[..whole].to_vec(), ch as usize, target)))
+        // v1.4.1 PERF: decode straight into a frame-aligned Vec (no truncating copy) and
+        // free the raw bytes before resampling to length: peak memory ~3x -> ~2x the track.
+        let whole = b.len() / 2 / ch as usize * ch as usize;
+        let v: Vec<i16> = b[..whole * 2].chunks_exact(2).map(|p| i16::from_le_bytes([p[0], p[1]])).collect();
+        drop(b);
+        Some((ch, fit_len(v, ch as usize, target)))
     };
     let mut tracks = Vec::new();
     if let Some((ch, m)) = read_raw("mic.raw", mic_ch) { tracks.push(Track { name: "Mic".into(), ch, data: Arc::new(m), gain: 1.0, muted: false }); }
     if let Some((ch, v)) = read_raw("sys.raw", sys_ch) { tracks.push(Track { name: "System".into(), ch, data: Arc::new(v), gain: 1.0, muted: false }); }
-    let mut p = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: src.count() }], tracks, ..Default::default() }, src, undo: vec![], redo: vec![], dirty: true, saved: vec![] };
+    let mut p = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: src.count() }], tracks, ..Default::default() }, src, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
     p.save()?;
     clear_rec_spill(dir);
     Ok(p)
@@ -2085,17 +2125,18 @@ impl Source {
             let mut camw = match &self.cam { Some(_) => Some((BufWriter::new(File::create(&pcm).map_err(es)?), BufWriter::new(File::create(&pci).map_err(es)?))), None => None };
             let mut cam_seen: HashMap<u64, (u64, u32)> = HashMap::new();
             let mut cam_off = 0u64;
-            let mut prev_sf: Option<u32> = None;
+            // v1.4.1 FIX: folded events (clicks inside Fast segments survive compaction;
+            // repeats are cleared exactly as before)
+            let oev = out_events(self, edit);
+            let mut oi = 0usize;
             for s in &edit.segs {
                 for k in 0..s.len() {
                     let sf = s.src_at(k);
                     if let Some(w) = &mut evw {
-                        let mut e = self.ev(sf);
-                        // a held/repeated frame must not replay its click ring over and over
-                        if prev_sf == Some(sf) { e.f &= !(EV_CLICK | EV_KEY); }
+                        let e = oev.get(oi).copied().unwrap_or_default();
                         w.write_all(&e.to_bytes()).map_err(es)?;
                     }
-                    prev_sf = Some(sf);
+                    oi += 1;
                     if let (Some((cd, ci)), Some(c)) = (&mut camw, &self.cam) {
                         let (co, cl) = c.idx.get(sf as usize).copied().unwrap_or((0, 0));
                         let ne = if cl == 0 { (0, 0) } else { match cam_seen.get(&co) { Some(e) => *e, None => {
@@ -2439,7 +2480,15 @@ struct Project {
     /// be reused (no ABA). Save skips a WAV whose buffer is unchanged: Ctrl+S on a long
     /// project no longer rewrites hundreds of MB when only an edit or a gain changed.
     saved: Vec<std::sync::Weak<Vec<i16>>>,
+    /// v1.4.1 PERF: what the last autosave wrote, so an unchanged project is not autosaved
+    /// again every minute and an autosave track WAV is rewritten only when its buffer changed.
+    asv: AutosaveState,
 }
+
+/// v1.4.1: last autosave written: project text and, per track, the buffer behind
+/// `autosave_track_{i}.wav` (Weak, same no-ABA reasoning as `saved`).
+#[derive(Default)]
+struct AutosaveState { txt: String, tracks: Vec<std::sync::Weak<Vec<i16>>> }
 
 /// Max audio tracks accepted from a project file (v1.3.1: memory/DoS guard on load).
 const MAX_TRACKS: usize = 64;
@@ -2480,22 +2529,34 @@ impl Project {
 
     /// v1.4.0: snapshot for the background autosave thread. Tracks whose buffer is the one
     /// last saved point at their canonical WAV; changed ones go to autosave_track_N.wav.
-    fn autosave_job(&self) -> impl FnOnce() -> Res<()> + Send + 'static {
+    /// v1.4.1: `None` when nothing changed since the last autosave (and its files are still
+    /// on disk). Records what it is about to write; `autosave_failed` forgets it on error.
+    fn autosave_job(&mut self) -> Option<impl FnOnce() -> Res<()> + Send + 'static> {
         let dir = self.src.dir.clone();
         let mut txt = self.header_text();
         let mut writes: Vec<(PathBuf, u16, Arc<Vec<i16>>)> = Vec::new();
+        let ptr_eq = |w: Option<&std::sync::Weak<Vec<i16>>>, a: &Arc<Vec<i16>>| w.map(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(a))).unwrap_or(false);
+        let mut asv_tracks = Vec::with_capacity(self.edit.tracks.len());
         for (i, t) in self.edit.tracks.iter().enumerate() {
             let canon = format!("track_{i}.wav");
-            let same = self.saved.get(i).map(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(&t.data))).unwrap_or(false) && dir.join(&canon).is_file();
-            let f = if same { canon } else { let f = format!("{AUTOSAVE_PREFIX}track_{i}.wav"); writes.push((dir.join(&f), t.ch, t.data.clone())); f };
+            let same = ptr_eq(self.saved.get(i), &t.data) && dir.join(&canon).is_file();
+            let f = if same { asv_tracks.push(std::sync::Weak::new()); canon } else {
+                let f = format!("{AUTOSAVE_PREFIX}track_{i}.wav");
+                // v1.4.1 PERF: skip a WAV the previous autosave already wrote from this buffer
+                if !(ptr_eq(self.asv.tracks.get(i), &t.data) && dir.join(&f).is_file()) { writes.push((dir.join(&f), t.ch, t.data.clone())); }
+                asv_tracks.push(Arc::downgrade(&t.data));
+                f
+            };
             txt += &format!("track={}|{}|{}|{}\n", sanitize_name(&t.name), t.gain, t.muted as u8, f);
         }
-        move || {
+        if writes.is_empty() && txt == self.asv.txt && dir.join(AUTOSAVE_TXT).is_file() { return None; }
+        self.asv = AutosaveState { txt: txt.clone(), tracks: asv_tracks };
+        Some(move || {
             for (path, ch, data) in &writes { write_wav(path, *ch, AR, data)?; }
             let tmp = dir.join(format!("{AUTOSAVE_TXT}.tmp"));
             std::fs::write(&tmp, &txt).map_err(es)?;
             std::fs::rename(&tmp, dir.join(AUTOSAVE_TXT)).map_err(es)
-        }
+        })
     }
 
     fn save(&mut self) -> Res<()> {
@@ -2623,7 +2684,7 @@ impl Project {
         for o in &mut edit.ov { o.end = o.end.min(tot); }
         edit.ov.retain(|o| o.end > o.start);
         let dirty = txtname != "project.txt"; // recovered autosave: unsaved until Save
-        Ok(Project { src, edit, undo: vec![], redo: vec![], dirty, saved })
+        Ok(Project { src, edit, undo: vec![], redo: vec![], dirty, saved, asv: AutosaveState::default() })
     }
 }
 
@@ -3296,6 +3357,47 @@ struct RenderCtx {
     src: Arc<Source>, map: Vec<u32>, ov: Vec<Overlay>, fx: FxSettings,
     zoom: Vec<[f32; 3]>, // per output frame: scale, cx, cy (empty = no zoom anywhere)
     ring_n: u32,
+    ev: Vec<Ev>,     // v1.4.1: per output frame, clicks/keys folded (see out_events); empty = no .ev
+    need: Vec<bool>, // v1.4.1 PERF: precomputed needs() bitmap, O(frames + overlays) to build
+}
+
+/// v1.4.1 FIX: input events per *output* frame. v1.4.0 looked at the mapped source frame
+/// only, so a click or keystroke on a source frame that a Fast segment skips (at 4x, three of
+/// every four) vanished: no click ring, and Auto zoom ignored it. Now CLICK/KEY (plus the
+/// button bits) of skipped frames are folded into the output frame that shows them, taking
+/// the click's own position. A source frame shown again (Hold, or a repeat at the seam of two
+/// segments) has CLICK/KEY cleared, so one click rings once. Fast steps are at most 64
+/// source frames, so this is O(output frames x speed).
+fn out_events(src: &Source, edit: &Edit) -> Vec<Ev> {
+    if !src.has_ev() { return vec![]; }
+    let n_src = src.count();
+    let mut out = Vec::with_capacity(edit.total() as usize);
+    let mut prev: Option<u32> = None;
+    for s in &edit.segs {
+        let len = s.len();
+        for k in 0..len {
+            let sf = s.src_at(k);
+            let mut e = src.ev(sf);
+            if prev == Some(sf) {
+                e.f &= !(EV_CLICK | EV_KEY);
+            } else if let Seg::Fast { .. } = s {
+                // frames skipped between this output frame and the next one of the segment
+                let next = s.src_at(k + 1).min(n_src);
+                for j in sf.saturating_add(1)..next {
+                    let x = src.ev(j);
+                    if x.f & EV_CLICK != 0 && e.f & EV_CLICK == 0 && x.f & EV_VIS != 0 {
+                        // the ring is drawn where the (first) click happened
+                        e.x = x.x; e.y = x.y; e.f |= EV_VIS;
+                    }
+                    if x.f & EV_CLICK != 0 { e.f |= x.f & (EV_CLICK | EV_LDOWN | EV_RDOWN); }
+                    if x.f & EV_KEY != 0 && x.f & EV_VIS != 0 { e.f |= EV_KEY; }
+                }
+            }
+            prev = Some(sf);
+            out.push(e);
+        }
+    }
+    out
 }
 
 static FONT: std::sync::OnceLock<Option<fontdue::Font>> = std::sync::OnceLock::new();
@@ -3312,16 +3414,39 @@ impl RenderCtx {
         if edit.ov.is_empty() && !evfx && !camfx { return None; }
         let mut map = Vec::with_capacity(edit.total() as usize);
         for s in &edit.segs { for k in 0..s.len() { map.push(s.src_at(k)); } }
-        let mut c = RenderCtx { src: src.clone(), map, ov: edit.ov.clone(), fx, zoom: vec![], ring_n: (src.fps / 2).max(3) };
+        let ev = out_events(src, edit); // v1.4.1
+        let mut c = RenderCtx { src: src.clone(), map, ov: edit.ov.clone(), fx, zoom: vec![], ring_n: (src.fps / 2).max(3), ev, need: vec![] };
         c.build_zoom();
+        c.build_need();
         Some(Arc::new(c))
     }
 
-    fn ev_at(&self, f: u32) -> Ev { self.map.get(f as usize).map(|&s| self.src.ev(s)).unwrap_or_default() }
-    /// A click counts once: on a held/repeated source frame it would otherwise re-trigger.
-    fn click_at(&self, g: u32) -> bool {
-        let e = self.ev_at(g);
-        e.f & EV_CLICK != 0 && e.f & EV_VIS != 0 && (g == 0 || self.map.get(g as usize - 1) != self.map.get(g as usize))
+    // v1.4.1: events come from the folded per-output-frame table (repeats already cleared)
+    fn ev_at(&self, f: u32) -> Ev { self.ev.get(f as usize).copied().unwrap_or_default() }
+    fn click_at(&self, g: u32) -> bool { let e = self.ev_at(g); e.f & EV_CLICK != 0 && e.f & EV_VIS != 0 }
+
+    /// v1.4.1 PERF: v1.4.0's needs() scanned every overlay and `ring_n` frames of click history
+    /// per call (O(frames x overlays) per export). Build the answer once with a difference
+    /// array over overlay spans and ring spans.
+    fn build_need(&mut self) {
+        let n = self.map.len();
+        if self.fx.cam_show && self.src.cam.is_some() { self.need = vec![true; n]; return; }
+        let mut d = vec![0i32; n + 1];
+        let mut add = |a: usize, b: usize| { let b = b.min(n); if a < b { d[a] += 1; d[b] -= 1; } };
+        for o in &self.ov { if !matches!(o.kind, OvKind::Zoom { .. }) { add(o.start as usize, o.end as usize); } }
+        let evfx = !self.ev.is_empty();
+        if evfx && self.fx.click_rings {
+            for g in 0..n { if self.click_at(g as u32) { add(g, g + self.ring_n as usize); } }
+        }
+        let mut need = Vec::with_capacity(n);
+        let mut run = 0i32;
+        for (f, dv) in d.iter().take(n).enumerate() {
+            run += dv;
+            need.push(run > 0
+                || self.zoom.get(f).is_some_and(|z| z[0] > 1.001)
+                || (evfx && self.fx.cursor_hl && self.ev[f].f & EV_VIS != 0));
+        }
+        self.need = need;
     }
 
     fn build_zoom(&mut self) {
@@ -3372,13 +3497,16 @@ impl RenderCtx {
 
     fn zoom_at(&self, f: u32) -> [f32; 3] { self.zoom.get(f as usize).copied().unwrap_or([1.0, 0.5, 0.5]) }
 
-    /// Does output frame `f` differ from its source JPEG?
-    fn needs(&self, f: u32) -> bool {
+    /// Does output frame `f` differ from its source JPEG? (v1.4.1 PERF: O(1) lookup)
+    fn needs(&self, f: u32) -> bool { self.need.get(f as usize).copied().unwrap_or(false) }
+
+    /// Reference (v1.4.0-style) evaluation, used by the selftest to check `need`.
+    fn needs_slow(&self, f: u32) -> bool {
         if (f as usize) >= self.map.len() { return false; }
         if self.fx.cam_show && self.src.cam.is_some() { return true; }
         if self.zoom_at(f)[0] > 1.001 { return true; }
         if self.ov.iter().any(|o| o.active(f) && !matches!(o.kind, OvKind::Zoom { .. })) { return true; }
-        if self.src.has_ev() {
+        if !self.ev.is_empty() {
             if self.fx.cursor_hl && self.ev_at(f).f & EV_VIS != 0 { return true; }
             if self.fx.click_rings && (0..self.ring_n).any(|k| f >= k && self.click_at(f - k)) { return true; }
         }
@@ -3400,7 +3528,7 @@ impl RenderCtx {
                 match o.kind { OvKind::Blur => im.blur(r), OvKind::Pixelate => im.pixelate(r), _ => {} }
             }
             // 2. cursor emphasis (under the annotations)
-            if self.src.has_ev() {
+            if !self.ev.is_empty() {
                 let base = (0.028 * H).max(12.0);
                 if self.fx.cursor_hl {
                     let e = self.ev_at(f);
@@ -3756,13 +3884,10 @@ impl Img<'_> {
 fn auto_zoom(src: &Source, edit: &Edit, scale: f32) -> Vec<Overlay> {
     if !src.has_ev() { return vec![]; }
     let fps = src.fps as f32;
-    let mut map = Vec::with_capacity(edit.total() as usize);
-    for s in &edit.segs { for k in 0..s.len() { map.push(s.src_at(k)); } }
-    let n = map.len() as u32;
-    let act: Vec<u32> = (0..n).filter(|&f| {
-        let e = src.ev(map[f as usize]);
-        e.f & (EV_CLICK | EV_KEY) != 0 && e.f & EV_VIS != 0 && (f == 0 || map[f as usize - 1] != map[f as usize])
-    }).collect();
+    // v1.4.1 FIX: shared folded event table, so activity inside sped-up parts counts too
+    let ev = out_events(src, edit);
+    let n = ev.len() as u32;
+    let act: Vec<u32> = (0..n).filter(|&f| { let e = ev[f as usize]; e.f & (EV_CLICK | EV_KEY) != 0 && e.f & EV_VIS != 0 }).collect();
     let (gap, pre, post, minl, merge) = ((2.5 * fps) as u32, (0.6 * fps) as u32, (1.5 * fps) as u32, (2.0 * fps) as u32, fps as u32);
     let mut bursts: Vec<(u32, u32)> = vec![];
     for &f in &act {
@@ -4101,6 +4226,15 @@ fn export_mkv_inner(path: &Path, tmp: &Path, src: &Arc<Source>, edit: &Edit, pro
     let nthreads = thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 16);
     let mut rendered: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut abuf = Vec::with_capacity(spf * 4);
+    // v1.4.1 PERF: output->source map built once (shared with RenderCtx when present).
+    // v1.4.0 called edit.src_frame() per frame, a linear walk over the segments each time:
+    // O(frames x segments), noticeable on long, heavily cut timelines.
+    let own_map;
+    let map: &[u32] = match &rctx {
+        Some(rc) => &rc.map,
+        None => { own_map = edit.segs.iter().flat_map(|s| (0..s.len()).map(move |k| s.src_at(k))).collect::<Vec<u32>>(); &own_map }
+    };
+    if map.len() != total as usize { return Err("timeline corrupt".into()); }
     let mut f = 0u32;
     while f < total {
         if cancel.load(Relaxed) { return Err("export cancelled".into()); } // caller removes the .part
@@ -4125,7 +4259,7 @@ fn export_mkv_inner(path: &Path, tmp: &Path, src: &Arc<Source>, edit: &Edit, pro
             let jpg: &Vec<u8> = match rendered.get(&fr) {
                 Some(j) => j,
                 None => {
-                    let sf = edit.src_frame(fr).ok_or("timeline corrupt")?;
+                    let sf = map[fr as usize]; // v1.4.1 PERF: O(1)
                     if cache.as_ref().map(|c| c.0 != sf).unwrap_or(true) { cache = Some((sf, src.read(sf)?)); }
                     &cache.as_ref().unwrap().1
                 }
@@ -4361,7 +4495,11 @@ fn ffmpeg_run(exe: &Path, input: &Path, output: &Path, h264: Option<&str>, dur_u
     } else {
         c.args(&v).args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]);
     }
-    c.arg(output).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // v1.4.1 FIX: ffmpeg writes to a temp file renamed over `output` only on success.
+    // v1.4.0 wrote `output` in place with -y and deleted it on failure or cancel, so a failed
+    // re-export destroyed the user's previous good file of the same name.
+    let part = { let mut s = output.as_os_str().to_owned(); s.push(".part"); PathBuf::from(s) };
+    c.arg(&part).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = c.spawn().map_err(|e| format!("ffmpeg: {e}"))?;
     let done_us = Arc::new(AtomicU64::new(0));
     let so = child.stdout.take().map(|o| {
@@ -4375,9 +4513,15 @@ fn ffmpeg_run(exe: &Path, input: &Path, output: &Path, h264: Option<&str>, dur_u
             }
         })
     });
+    // v1.4.1 FIX: keep only the stderr tail while reading. v1.4.0 buffered all of it and
+    // trimmed afterwards, so a chatty/looping ffmpeg could grow memory without bound.
     let se = child.stderr.take().map(|mut e| thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = e.read_to_end(&mut v);
+        let (mut v, mut buf) = (Vec::with_capacity(16384), [0u8; 4096]);
+        while let Ok(n) = e.read(&mut buf) {
+            if n == 0 { break; }
+            v.extend_from_slice(&buf[..n]);
+            if v.len() > 16384 { v.drain(..v.len() - 8192); }
+        }
         if v.len() > 8192 { v.drain(..v.len() - 8192); }
         v
     }));
@@ -4385,7 +4529,7 @@ fn ffmpeg_run(exe: &Path, input: &Path, output: &Path, h264: Option<&str>, dur_u
         if cancel.load(Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(output);
+            let _ = std::fs::remove_file(&part); // v1.4.1: the user's existing file is untouched
             return Err("export cancelled".into());
         }
         match child.try_wait() {
@@ -4395,16 +4539,18 @@ fn ffmpeg_run(exe: &Path, input: &Path, output: &Path, h264: Option<&str>, dur_u
                 progress.store(span.0 + ((span.1 - span.0) as f64 * f) as u32, Relaxed);
                 thread::sleep(Duration::from_millis(50));
             }
-            Err(e) => { let _ = child.kill(); return Err(format!("ffmpeg: {e}")); }
+            // v1.4.1 FIX: reap the child (no zombie) and drop the partial output
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); let _ = std::fs::remove_file(&part); return Err(format!("ffmpeg: {e}")); }
         }
     };
     if let Some(h) = so { let _ = h.join(); }
     let err = se.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
-        let _ = std::fs::remove_file(output); // v1.3.1 FIX: no truncated MP4 left behind
+        let _ = std::fs::remove_file(&part); // v1.4.1: partial output only; `output` untouched
         let err = String::from_utf8_lossy(&err);
         return Err(format!("ffmpeg failed: {}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("unknown error")));
     }
+    std::fs::rename(&part, output).map_err(|e| { let _ = std::fs::remove_file(&part); format!("{}: {e}", output.display()) })?;
     progress.store(span.1, Relaxed);
     Ok(())
 }
@@ -4557,11 +4703,20 @@ impl App {
     fn autosave_tick(&mut self) {
         if self.last_autosave.elapsed() < Duration::from_secs(60) { return; }
         if self.autosave.as_ref().map(|h| !h.is_finished()).unwrap_or(false) { return; }
-        if let Some(h) = self.autosave.take() { if let Ok(Err(e)) = h.join() { eprintln!("[autosave] {e}"); } }
+        if let Some(h) = self.autosave.take() {
+            let r = h.join().unwrap_or_else(|_| Err("autosave thread panicked".into()));
+            if let Err(e) = r {
+                // v1.4.1 FIX: forget what the failed run claimed to write (so the next run
+                // retries everything) and tell the user; v1.4.0 only printed to stderr.
+                if let Some(p) = self.proj.as_mut() { p.asv = AutosaveState::default(); }
+                eprintln!("[autosave] {e}");
+                self.status = format!("Autosave failed: {e}");
+            }
+        }
         self.last_autosave = Instant::now();
-        let Some(p) = self.proj.as_ref().filter(|p| p.dirty) else { return };
         if self.rec.is_some() || self.narr.is_some() { return; }
-        let job = p.autosave_job();
+        let Some(p) = self.proj.as_mut().filter(|p| p.dirty) else { return };
+        let Some(job) = p.autosave_job() else { return }; // v1.4.1: unchanged since last autosave
         self.autosave = thread::Builder::new().name("autosave".into()).spawn(job).ok();
     }
 
@@ -5146,11 +5301,13 @@ fn preview_event(app: &Shared, ui: &Ui, ev: Event) -> bool {
                     o.x = (o.x - o.w / 2.0).clamp(0.0, 1.0 - o.w); o.y = (o.y - o.h / 2.0).clamp(0.0, 1.0 - o.h);
                 }
                 OvKind::Zoom { scale, .. } => {
-                    if tiny { return true; }
+                    // v1.4.1 FIX: redraw on the discard paths too (the rubber band stayed
+                    // painted on the preview until something else refreshed it)
+                    if tiny { drop(a); refresh(app, ui); return true; }
                     // keep the frame's aspect: the zoomed view is what fills the output
                     *scale = (1.0 / o.w.max(o.h)).clamp(1.25, 4.0);
                 }
-                _ => if tiny { return true; },
+                _ => if tiny { drop(a); refresh(app, ui); return true; },
             }
             a.push_undo();
             if let Some(p) = a.proj.as_mut() {
@@ -5469,7 +5626,14 @@ fn offer_recovery(app: &Shared, ui: &Ui) {
                     a.status = format!("Recovered {secs:.1}s from {}", dir.display());
                     return;
                 }
-                Err(e) => alert(&format!("Recovery failed:\n{e}")),
+                // v1.4.1 FIX: a recording that can't be recovered was offered again on every
+                // start, forever. Let the user keep it for later or stop being asked.
+                Err(e) => {
+                    let m = esc(&format!("Recovery failed:\n{e}\n\nThe files stay in:\n{}", dir.display()));
+                    if dialog::choice2_default(&m, "Ask again next time", "Stop asking", "") == Some(1) {
+                        let _ = std::fs::remove_file(dir.join(REC_MARK));
+                    }
+                }
             },
             // keep the media, just stop asking
             Some(2) => { let _ = std::fs::remove_file(dir.join(REC_MARK)); }
@@ -5806,7 +5970,7 @@ fn stop_recording(app: &Shared, ui: &Ui) {
         // Separate tracks: mic and system audio can be muted/replaced/re-recorded independently.
         if let Some((ch, m)) = mic { tracks.push(Track { name: "Mic".into(), ch, data: Arc::new(m), gain: 1.0, muted: false }); }
         if let Some((ch, v)) = sys { tracks.push(Track { name: "System".into(), ch, data: Arc::new(v), gain: 1.0, muted: false }); }
-        let mut p = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: src.count() }], tracks, ..Default::default() }, src, undo: vec![], redo: vec![], dirty: true, saved: vec![] };
+        let mut p = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: src.count() }], tracks, ..Default::default() }, src, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
         p.save()?;
         clear_rec_spill(&dir); // v1.4.0: tracks are in WAVs now; drop raw spill + recovery marker
         Ok((p, frames, err))
@@ -7322,6 +7486,33 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         assert_eq!(z.len(), 1);
         assert!(z[0].start <= k && z[0].end > k && z[0].end - z[0].start >= 2 * fps.min(n));
         println!("click ring spans {} frames; auto zoom {}..{} around click at {k}", rc.ring_n, z[0].start, z[0].end);
+        // v1.4.1: precomputed need bitmap == reference evaluation, with every effect on
+        for fx in [FxSettings { cam_show: false, ..Default::default() }, FxSettings { cam_show: false, cursor_hl: true, ..Default::default() }] {
+            let mut d2 = d.clone(); d2.fx = fx; d2.ov = ov_all.clone();
+            let rc = RenderCtx::new(&s2, &d2).ok_or("need ctx")?;
+            assert!((0..n + 2).all(|f| rc.needs(f) == rc.needs_slow(f)), "need bitmap != needs_slow");
+        }
+        // v1.4.1: a click on a source frame skipped by a 4x speed-up still rings (right button
+        // -> right-click colour), once; a Hold repeating the click frame does not re-ring.
+        if n >= 40 {
+            let mut s3 = Source::open(&dir, dims.0, dims.1, fps)?;
+            for f in 0..n as usize { s3.ev[f] = Ev { x: 10, y: 10, f: EV_VIS }; }
+            s3.ev[21] = Ev { x: 40, y: 30, f: EV_VIS | EV_CLICK | EV_RDOWN }; // 4x shows 20, 24..: 21 skipped
+            s3.ev[32] = Ev { x: 10, y: 10, f: EV_VIS | EV_CLICK | EV_LDOWN }; // shown, then held
+            let s3 = Arc::new(s3);
+            let mut d3 = Edit { segs: vec![Seg::Fast { start: 20, len: 4, sp: 400, ph: 0 }, Seg::Hold { frame: 32, len: 3 }], fx: FxSettings { cam_show: false, ..Default::default() }, ..Default::default() };
+            let ev = out_events(&s3, &d3);
+            assert_eq!(ev.len(), 7);
+            assert!(ev[0].f & EV_CLICK != 0 && ev[0].f & EV_RDOWN != 0 && (ev[0].x, ev[0].y) == (40, 30), "folded click: {:?}", ev[0]);
+            assert!(ev[1].f & EV_CLICK == 0 && ev[2].f & EV_CLICK == 0 && ev[3].f & EV_CLICK != 0, "clicks: {ev:?}");
+            assert!(ev[4..].iter().all(|e| e.f & EV_CLICK == 0), "held click must ring once: {ev:?}");
+            let rc = RenderCtx::new(&s3, &d3).ok_or("fast ctx")?;
+            assert!(rc.needs(0) && rc.click_at(0));
+            d3.segs = vec![Seg::Src { start: 0, len: 20 }, Seg::Fast { start: 20, len: 4, sp: 400, ph: 0 }];
+            let z = auto_zoom(&s3, &d3, 2.0);
+            assert!(z.len() == 1 && z[0].start <= 20 && z[0].end > 20, "auto zoom must see sped-up clicks");
+            println!("clicks inside speed-ups: folded, coloured, rung once; need bitmap == reference");
+        }
     }
     // Project save/load keeps overlays + fx; autosave round trip + newer-autosave detection
     {
@@ -7331,7 +7522,7 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         for ext in MEDIA_EXTS { if dir.join(format!("frames.{ext}")).exists() { std::fs::copy(dir.join(format!("frames.{ext}")), pd.join(format!("frames.{ext}"))).map_err(es)?; } }
         let ps = Arc::new(Source::open(&pd, dims.0, dims.1, fps)?);
         let tr = Track { name: "Voice".into(), ch: 1, data: Arc::new(vec![100i16; n as usize * spf]), gain: 1.0, muted: false };
-        let mut pr = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: n }], tracks: vec![tr], ov: ov_all.clone(), fx: fxs }, src: ps, undo: vec![], redo: vec![], dirty: true, saved: vec![] };
+        let mut pr = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: n }], tracks: vec![tr], ov: ov_all.clone(), fx: fxs }, src: ps, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
         pr.save()?;
         let l = Project::load(&pd)?;
         assert_eq!(l.edit.ov, ov_all.iter().filter(|o| o.start < n).cloned().map(|mut o| { o.end = o.end.min(n); o }).collect::<Vec<_>>());
@@ -7341,8 +7532,16 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         pr.edit.ov.truncate(2);
         pr.edit.tracks[0].data = Arc::new(vec![7i16; n as usize * spf]); // changed track -> autosave_track_0.wav
         pr.dirty = true;
-        (pr.autosave_job())()?;
+        (pr.autosave_job().ok_or("autosave job missing")?)()?;
         assert!(has_newer_autosave(&pd) && pd.join("autosave_track_0.wav").is_file());
+        // v1.4.1: nothing changed -> no job; gain change -> job that rewrites text only
+        assert!(pr.autosave_job().is_none(), "unchanged project must not autosave again");
+        let wav_t = std::fs::metadata(pd.join("autosave_track_0.wav")).and_then(|m| m.modified()).map_err(es)?;
+        thread::sleep(Duration::from_millis(20));
+        pr.edit.tracks[0].gain = 0.5;
+        (pr.autosave_job().ok_or("gain change must autosave")?)()?;
+        assert_eq!(std::fs::metadata(pd.join("autosave_track_0.wav")).and_then(|m| m.modified()).map_err(es)?, wav_t, "unchanged buffer rewritten");
+        pr.edit.tracks[0].gain = 1.0;
         let r = Project::load_from(&pd, AUTOSAVE_TXT)?;
         assert!(r.dirty && r.edit.ov.len() == 2 && r.edit.tracks[0].data[5] == 7);
         pr.save()?;
@@ -7567,7 +7766,7 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             assert_eq!(d.tracks[0].frames(), d.total() as usize * spf);
         }
     }
-    let mut p = Project { src: src.clone(), edit: e.clone(), undo: vec![], redo: vec![], dirty: true, saved: vec![] };
+    let mut p = Project { src: src.clone(), edit: e.clone(), undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
     p.save()?;
     let mut p2 = Project::load(&dir)?;
     assert_eq!(p2.edit.segs, p.edit.segs);
@@ -7633,6 +7832,14 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         let mp4 = out.join("selftest_cancel.mp4");
         assert!(ffmpeg_convert(&ff, &mkv, &mp4, false, dur_us, &pg, &AtomicBool::new(true), (0, 1000)).is_err());
         assert!(!mp4.exists(), "cancelled ffmpeg left output");
+        // v1.4.1: a failed/cancelled re-export leaves an existing file of that name intact
+        let keep = out.join("selftest_keep.mov");
+        std::fs::write(&keep, b"previous good export").map_err(es)?;
+        assert!(ffmpeg_convert(&ff, &out.join("no_such_input.mkv"), &keep, true, dur_us, &pg, &AtomicBool::new(false), (0, 1000)).is_err());
+        assert!(ffmpeg_convert(&ff, &mkv, &keep, true, dur_us, &pg, &AtomicBool::new(true), (0, 1000)).is_err());
+        assert_eq!(std::fs::read(&keep).map_err(es)?, b"previous good export", "failed ffmpeg destroyed the existing file");
+        let mut kp = keep.clone().into_os_string(); kp.push(".part");
+        assert!(!PathBuf::from(kp).exists(), "ffmpeg .part left behind");
         // v1.4.0: full MP4 encode with whichever H.264 encoder was picked (GPU or libx264)
         let mp4 = out.join("selftest.mp4");
         let t = Instant::now();

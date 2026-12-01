@@ -1,12 +1,12 @@
-# ScreenReel v1.4.0 — User & Developer Guide
+# ScreenReel v1.4.1 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.4.0.rs` (single file, about 7,700 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.4.0.sh` |
-| CI | `.github/workflows/screenreel_v1.4.0.yml` |
+| Source | `screenreel_v1.4.1.rs` (single file, about 7,900 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.4.1.sh` |
+| CI | `.github/workflows/screenreel_v1.4.1.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -56,7 +56,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.4.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.4.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.4.1-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.4.1-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -650,6 +650,22 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 ---
 
 ## 9. Changelog
+
+**1.4.1** (2026-12-01), an audit release:
+- Fix (Windows): webcam listing put the UI thread in the COM multithreaded apartment, which can break drag-and-drop and some shell dialogs. Listing now runs on a short-lived worker thread
+- Fix: a stalled webcam could hang **Stop** forever. Shutdown now waits at most 2 s, then detaches the capture thread
+- Fix: clicks and keys made while **paused** showed up as a click ring or zoom target right after Resume
+- Fix: clicks shorter than one frame lost which button was pressed, so right-click rings came out in the left-click colour
+- Fix: clicks and typing inside **sped-up** parts were dropped (at 4× three of every four frames are skipped). They now ring once, drive Auto zoom, and survive Compact
+- Fix: a failed or cancelled MOV/MP4 re-export deleted the existing file of the same name. ffmpeg now writes to a `.part` file that replaces the target only on success. The child process is always reaped, and its stderr capture is bounded
+- Fix: if the crash-safety audio spill failed mid-take (for example, disk full), spilling stopped silently. It is now reported as a recording warning
+- Fix: a recording that couldn't be recovered was offered again on every start. You can now choose **Stop asking**
+- Fix: autosave errors only went to stderr. They now appear in the status bar, and the next autosave retries in full
+- Fix: discarding a too-small zoom or box annotation left its outline on the preview
+- Perf: an unchanged project is no longer autosaved every minute, and autosave WAVs are rewritten only when their audio changed
+- Perf: the check for which frames need effects is now a precomputed bitmap (O(frames + overlays), was O(frames × overlays)). Export no longer walks the segment list for every frame
+- Perf: crash recovery uses about a third less peak memory per audio track
+- `--selftest` adds checks for folded clicks in speed-ups and holds, need-bitmap vs. reference, autosave skip, and an existing file surviving a failed or cancelled ffmpeg run
 
 **1.4.0** (2026-11-28):
 - **Live voice FX while recording:** noise reduction (RNNoise), noise gate, voice EQ presets, de-esser and opto compressor on the mic as you record; the same chain as **Voice FX…** for any track
