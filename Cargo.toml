@@ -1,8 +1,8 @@
-# ScreenReel v1.4.1 — lightweight screen recorder/editor (Rust + FLTK)
-# Single-file source: screenreel_v1.4.1.rs  |  build helper: build_screenreel_v1.4.1.sh
+# ScreenReel v1.4.2 — lightweight screen recorder/editor (Rust + FLTK)
+# Single-file source: screenreel_v1.4.2.rs  |  build helper: build_screenreel_v1.4.2.sh
 [package]
 name = "screenreel"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 rust-version = "1.79"          # std::path::absolute
 description = "Lightweight ScreenPal-style screen recorder with lossless (no re-encode) editing"
@@ -10,7 +10,7 @@ license = "MIT"
 
 [[bin]]
 name = "screenreel"
-path = "screenreel_v1.4.1.rs"
+path = "screenreel_v1.4.2.rs"
 
 [dependencies]
 fltk = { version = "1.5", features = ["no-pango"] }          # FLTK statically linked; no pango/cairo

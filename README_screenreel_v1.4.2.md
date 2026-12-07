@@ -1,12 +1,12 @@
-# ScreenReel v1.4.1 — User & Developer Guide
+# ScreenReel v1.4.2 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.4.1.rs` (single file, about 7,900 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.4.1.sh` |
-| CI | `.github/workflows/screenreel_v1.4.1.yml` |
+| Source | `screenreel_v1.4.2.rs` (single file, about 7,900 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.4.2.sh` |
+| CI | `.github/workflows/screenreel_v1.4.2.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -56,7 +56,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.4.1-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.4.1-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.4.2-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.4.2-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -650,6 +650,13 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 ---
 
 ## 9. Changelog
+
+**1.4.2** (2026-12-07), an efficiency release (no new features):
+- Perf: **export pipelining.** The next second of effect frames is rendered on worker threads while the current second is muxed and written, so cores no longer idle during disk writes
+- Perf: **preview frame cache.** Up to 64 finished preview frames (48 MB cap) are kept, so scrubbing back over effect frames is instant. The cache is dropped on any edit or reopen
+- Perf: **allocation-free audio spill.** Samples are encoded through a fixed buffer instead of a new allocation for every device chunk
+- CI: workflow actions moved to Node 24-capable versions (checkout, upload and download-artifact v5)
+- Reviewed and left unchanged: dead-air scan (already checks audio first and skips unchanged frames) and undo (snapshots already share audio buffers, so only the small segment and overlay lists are copied, which a delta log wouldn't improve)
 
 **1.4.1** (2026-12-01), an audit release:
 - Fix (Windows): webcam listing put the UI thread in the COM multithreaded apartment, which can break drag-and-drop and some shell dialogs. Listing now runs on a short-lived worker thread

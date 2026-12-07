@@ -1,5 +1,5 @@
-//! ScreenReel v1.4.1 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.4.1.rs
+//! ScreenReel v1.4.2 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.4.2.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,9 @@
 //!
 //! Changelog
 //! ---------
+//! 1.4.2  Efficiency release: export renders the next 1 s cluster while writing the current
+//!        one; preview keeps a byte-capped frame cache; audio spill no longer allocates per
+//!        chunk. No behaviour changes.
 //! 1.4.1  Audit release. Fixes: Windows cam listing no longer switches the UI thread to MTA
 //!        COM; camera shutdown is bounded (2 s) so Stop can't hang; clicks/keys while paused
 //!        are dropped; short clicks keep their button; clicks/typing on frames skipped by
@@ -100,8 +103,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.4.1";
-const FILE_TAG: &str = "screenreel_v1.4.1";
+const VERSION: &str = "1.4.2";
+const FILE_TAG: &str = "screenreel_v1.4.2";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -1078,8 +1081,6 @@ impl AudioCapture {
             if v.is_empty() { return; }
             all.extend_from_slice(v);
             if let Some(w) = spill.as_mut() {
-                let mut bytes = Vec::with_capacity(v.len() * 2);
-                for s in v { bytes.extend_from_slice(&s.to_le_bytes()); }
                 // a full disk must not kill the take: stop spilling, keep recording in memory.
                 // v1.4.1 FIX: say so. v1.4.0 dropped the spill silently, so the user believed
                 // the take was crash-safe when it no longer was.
@@ -1087,7 +1088,13 @@ impl AudioCapture {
                     let mut g = err.lock().unwrap_or_else(|e| e.into_inner());
                     if g.is_none() { *g = Some(format!("crash-safety audio spill stopped ({e}); the take continues in memory")); }
                 };
-                if let Err(e) = w.write_all(&bytes) { fail(e); *spill = None; return; }
+                // v1.4.2 PERF: encode through a fixed stack buffer; v1.4.1 allocated a fresh
+                // Vec for every device chunk (hundreds per second) on the audio sink thread.
+                let mut buf = [0u8; 4096];
+                for part in v.chunks(buf.len() / 2) {
+                    for (d, s) in buf.chunks_exact_mut(2).zip(part) { d.copy_from_slice(&s.to_le_bytes()); }
+                    if let Err(e) = w.write_all(&buf[..part.len() * 2]) { fail(e); *spill = None; return; }
+                }
                 *since += v.len();
                 if *since >= AR as usize * ch as usize { *since = 0; if let Err(e) = w.flush() { fail(e); *spill = None; } }
             }
@@ -4224,7 +4231,6 @@ fn export_mkv_inner(path: &Path, tmp: &Path, src: &Arc<Source>, edit: &Edit, pro
     // at a time); all other frames are still copied byte-for-byte from the source.
     let rctx = RenderCtx::new(src, edit);
     let nthreads = thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 16);
-    let mut rendered: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut abuf = Vec::with_capacity(spf * 4);
     // v1.4.1 PERF: output->source map built once (shared with RenderCtx when present).
     // v1.4.0 called edit.src_frame() per frame, a linear walk over the segments each time:
@@ -4235,15 +4241,12 @@ fn export_mkv_inner(path: &Path, tmp: &Path, src: &Arc<Source>, edit: &Edit, pro
         None => { own_map = edit.segs.iter().flat_map(|s| (0..s.len()).map(move |k| s.src_at(k))).collect::<Vec<u32>>(); &own_map }
     };
     if map.len() != total as usize { return Err("timeline corrupt".into()); }
-    let mut f = 0u32;
-    while f < total {
-        if cancel.load(Relaxed) { return Err("export cancelled".into()); } // caller removes the .part
-        let c_ms = f as u64 * 1000 / fps as u64;
-        let c_end = (f + fps).min(total);
-        let mut body = uint(0xE7, c_ms);
-        rendered.clear();
+    // v1.4.2 PERF: render cluster k+1 on worker threads while cluster k is muxed and written.
+    // v1.4.1 alternated the two phases, leaving the cores idle during every disk write.
+    let render_cl = |f0: u32| -> Res<HashMap<u32, Vec<u8>>> {
+        let mut rendered = HashMap::new();
         if let Some(rc) = &rctx {
-            let todo: Vec<u32> = (f..c_end).filter(|&x| rc.needs(x)).collect();
+            let todo: Vec<u32> = (f0..(f0 + fps).min(total)).filter(|&x| rc.needs(x)).collect();
             if !todo.is_empty() {
                 let chunk = todo.len().div_ceil(nthreads);
                 let res: Vec<Res<Rendered>> = thread::scope(|sc| {
@@ -4255,6 +4258,20 @@ fn export_mkv_inner(path: &Path, tmp: &Path, src: &Arc<Source>, edit: &Edit, pro
                 for r in res { rendered.extend(r?); }
             }
         }
+        Ok(rendered)
+    };
+    let render_cl = &render_cl;
+    let mut f = 0u32;
+    thread::scope(|sc| -> Res<()> {
+    let mut pending = Some(sc.spawn(move || render_cl(0)));
+    while f < total {
+        // on cancel/error the scope still joins the one in-flight cluster (<= 1 s of frames)
+        if cancel.load(Relaxed) { return Err("export cancelled".into()); } // caller removes the .part
+        let c_ms = f as u64 * 1000 / fps as u64;
+        let c_end = (f + fps).min(total);
+        let mut body = uint(0xE7, c_ms);
+        let rendered = pending.take().ok_or("export pipeline")?.join().unwrap_or_else(|_| Err("render thread panicked".into()))?;
+        if c_end < total { pending = Some(sc.spawn(move || render_cl(c_end))); }
         for fr in f..c_end {
             let jpg: &Vec<u8> = match rendered.get(&fr) {
                 Some(j) => j,
@@ -4286,6 +4303,8 @@ fn export_mkv_inner(path: &Path, tmp: &Path, src: &Arc<Source>, edit: &Edit, pro
         f = c_end;
         progress.store(prog(f), Relaxed);
     }
+    Ok(())
+    })?;
     let cues_p = pos;
     let cues_el = el(0x1C53BB6B, &cues);
     w.write_all(&cues_el).map_err(es)?;
@@ -4574,6 +4593,14 @@ impl Decoder {
         let req: Arc<(Mutex<Option<DecReq>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
         let res: Arc<Mutex<Option<DecRes>>> = Arc::new(Mutex::new(None));
         let (rq, rs) = (req.clone(), res.clone());
+        // v1.4.2 PERF: small byte-capped cache of finished preview frames, so scrubbing back
+        // over frames with effects (or re-sizing back to a seen size) doesn't re-decode and
+        // re-render them. `owner` keeps the Source/RenderCtx alive while their entries exist,
+        // so a freed-then-reused address can never serve a stale picture; the cache is
+        // dropped whenever either one changes (edit, reopen).
+        let mut cache: std::collections::VecDeque<(DecKey, DecRes)> = std::collections::VecDeque::new();
+        let mut cache_bytes = 0usize;
+        let mut owner: Option<(Arc<Source>, Option<Arc<RenderCtx>>)> = None;
         thread::Builder::new().name("preview-dec".into()).spawn(move || loop {
             let r = {
                 let (m, cv) = &*rq;
@@ -4582,6 +4609,15 @@ impl Decoder {
                 while g.is_none() { g = cv.wait(g).unwrap_or_else(|e| e.into_inner()); }
                 g.take().unwrap()
             };
+            let same = owner.as_ref().is_some_and(|(s, c)| Arc::ptr_eq(s, &r.src)
+                && match (c, &r.ctx) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false });
+            if !same { cache.clear(); cache_bytes = 0; owner = Some((r.src.clone(), r.ctx.clone())); }
+            let key: DecKey = (r.frame, if r.ctx.is_some() { r.out } else { 0 }, r.tw, r.th, 0, 0);
+            if let Some((_, hit)) = cache.iter().find(|(k, _)| *k == key) {
+                *rs.lock().unwrap_or_else(|e| e.into_inner()) = Some(DecRes { frame: hit.frame, tw: hit.tw, th: hit.th, w: hit.w, h: hit.h, rgb: hit.rgb.clone() });
+                app::awake();
+                continue;
+            }
             let out = r.src.read(r.frame).and_then(|j| match &r.ctx {
                 Some(c) if c.needs(r.out) => c.render(r.out, &j),
                 _ => decode_jpeg_rgb(&j),
@@ -4590,7 +4626,13 @@ impl Decoder {
                 let (fw, fh) = fit(w as i32, h as i32, r.tw, r.th);
                 let (ow, oh) = if fw as usize >= w { (w, h) } else { (fw as usize, fh as usize) };
                 let px = scale_rgb(&rgb, w, h, ow, oh);
-                *rs.lock().unwrap_or_else(|e| e.into_inner()) = Some(DecRes { frame: r.frame, tw: r.tw, th: r.th, w: ow as i32, h: oh as i32, rgb: px });
+                let d = DecRes { frame: r.frame, tw: r.tw, th: r.th, w: ow as i32, h: oh as i32, rgb: px };
+                cache_bytes += d.rgb.len();
+                cache.push_back((key, DecRes { frame: d.frame, tw: d.tw, th: d.th, w: d.w, h: d.h, rgb: d.rgb.clone() }));
+                while (cache_bytes > 48 << 20 || cache.len() > 64) && cache.len() > 1 {
+                    if let Some((_, old)) = cache.pop_front() { cache_bytes -= old.rgb.len(); }
+                }
+                *rs.lock().unwrap_or_else(|e| e.into_inner()) = Some(d);
                 app::awake();
             }
         }).expect("spawn decoder");
