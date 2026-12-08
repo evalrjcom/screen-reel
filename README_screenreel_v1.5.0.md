@@ -1,12 +1,12 @@
-# ScreenReel v1.4.2 — User & Developer Guide
+# ScreenReel v1.5.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.4.2.rs` (single file, about 7,900 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.4.2.sh` |
-| CI | `.github/workflows/screenreel_v1.4.2.yml` |
+| Source | `screenreel_v1.5.0.rs` (single file, about 8,100 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.5.0.sh` |
+| CI | `.github/workflows/screenreel_v1.5.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -22,6 +22,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Visual timeline | Ruler, video lane (blue = recorded, orange = FREEZE, green = sped up, labelled "2×" etc.) and one waveform lane per audio track. Includes selection, playhead, zoom and scroll. Dead-air candidates show in red. |
 | Cut | Ripple-deletes the selection from the video and from every audio track. |
 | Insert freeze | Holds the frame under the playhead for N seconds. Tracks get matching silence, which you can narrate over. |
+| Chapter markers (v1.5.0) | **M** (or the ⚑ Marker button) adds a chapter at the playhead; **M** again on the same spot removes it; **Shift+M** renames it. Markers show as gold flags in the ruler, move with cuts, freezes and speed-ups, are saved in the project and are exported as chapters (see Export). |
 | Freeze selection | Holds the first frame of the selection across the whole range. Audio keeps playing. |
 | Opto compressor | Warm, CL 1B-style optical compressor for the mic (or any track). It has presets, a live transfer curve and A/B audition on the video before you apply. |
 | Normalize levels | Brings every track to the same loudness (ITU-R BS.1770 LUFS, e.g. −16 LUFS for voice). A look-ahead limiter keeps peaks under −1 dBFS. |
@@ -56,7 +57,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.4.2-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.4.2-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.5.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.5.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -109,7 +110,7 @@ All controls sit in one dock under the video preview. The preview takes the rest
 | **RECORD** | ● Record Screen, ● Record Region, fps, quality, Half-res, Cursor, Webcam |
 | **AUDIO IN** | mic, System audio, Live voice FX |
 | **PROJECT · EXPORT** | New, Open…, Save, then MKV · instant, MOV · lossless, MP4 · H.264, WAV · audio mix |
-| **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit |
+| **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit, ⚑ Marker |
 | **TRACK** | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove, **Opto compressor…**, **Voice FX…** |
 | **TOOLS** | **Normalize levels…**, **Auto-duck…**, Speed (picker, Mute audio, » Speed up sel.), Find dead air…, Remove dead air, Compact… |
 | **ANNOTATE** | tools (Select, Text, Arrow, Blur, Pixelate, Step, Zoom), colour, Delete, Edit text…, Time = selection, **Auto zoom**, **Effects…** |
@@ -138,6 +139,7 @@ These work when the timeline or window has focus.
 | Del / Backspace / **Ctrl+X** | Cut the selection |
 | **Ctrl+N** | New project (asks to save unsaved changes first) |
 | F | Insert a freeze at the playhead (length = spinner value) |
+| M / Shift+M | Add or remove a chapter marker at the playhead / rename the marker there |
 | ← / → | Step one frame |
 | Home / End | Jump to start / end |
 | Ctrl+Z / Ctrl+Y | Undo / redo |
@@ -317,6 +319,9 @@ It is lossless: the JPEG bytes are copied. The edit is flattened to one blue seg
 | MP4 · H.264 | H.264 at about CRF 18 quality + AAC 192k, faststart, for upload sites. Uses the GPU encoder when one works (see below) | Yes (labelled) | ffmpeg |
 | WAV · audio mix | 48 kHz stereo 16-bit mix of all unmuted tracks | n/a | nothing |
 
+### Chapters (v1.5.0)
+If the project has markers, MKV exports carry them as Matroska chapters. MOV and MP4 get them through ffmpeg (QuickTime chapter tracks always start at 0:00, so the first chapter starts there even if its marker is later). Every video export also writes `<file>.chapters.txt` next to it, in the list format YouTube reads from a video description (`0:00 Intro`). A `0:00 Start` line is added if the first marker isn't at the very start. YouTube needs at least three chapters, each at least 10 seconds long.
+
 ### GPU encoding for MP4 (v1.4.0)
 
 On the first MP4 export, ScreenReel checks which H.264 encoders your ffmpeg offers and test-encodes 0.3 s with each in turn (10 s limit per test), then uses the first that works for the rest of the session:
@@ -371,6 +376,7 @@ rec_20261125_193739/
   frames.cam.idx  v1.4.0, 12 bytes per screen frame; length 0 = no camera frame yet
   project.txt     v1.4.0 keys:
                     fx=cursor_hl click_rings cam_show cam_pos cam_size cam_shape cam_blur cam_mirror
+                    marker=frame title                      one per chapter marker (v1.5.0; frame in output time)
                     ov=K start end x y w h rrggbb[|text]   one per annotation; K = T text, A arrow,
                       B blur, P pixelate, S step (+ n), Z zoom (+ scale follow). x/y/w/h are fractions
                       of the frame; text escapes \n and \\.
@@ -650,6 +656,11 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 ---
 
 ## 9. Changelog
+
+**1.5.0** (2026-12-08), chapter markers:
+- New: **chapter markers.** `M` / ⚑ Marker adds or removes one at the playhead, `Shift+M` renames it. They are drawn in the ruler, follow ripple edits (cut, freeze, speed-up), are part of undo and the project file, and need no new dependency
+- New: **chapters on export.** MKV chapters, MOV and MP4 chapters through ffmpeg, and a YouTube-style `.chapters.txt` beside every video export
+- `--selftest` adds checks for marker save/load, remapping and duplicate handling, the text list, and reading the chapters back from MKV and MOV with ffprobe
 
 **1.4.2** (2026-12-07), an efficiency release (no new features):
 - Perf: **export pipelining.** The next second of effect frames is rendered on worker threads while the current second is muxed and written, so cores no longer idle during disk writes

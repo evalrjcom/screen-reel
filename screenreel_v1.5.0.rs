@@ -1,5 +1,5 @@
-//! ScreenReel v1.4.2 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.4.2.rs
+//! ScreenReel v1.5.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.5.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,9 @@
 //!
 //! Changelog
 //! ---------
+//! 1.5.0  Chapter markers: M / Shift+M / the Marker button; gold flags in the ruler; markers
+//!        follow ripple edits and undo; saved as `marker=` lines; exported as MKV chapters
+//!        (MOV/MP4 via ffmpeg) plus a YouTube-style `<file>.chapters.txt`.
 //! 1.4.2  Efficiency release: export renders the next 1 s cluster while writing the current
 //!        one; preview keeps a byte-capped frame cache; audio spill no longer allocates per
 //!        chunk. No behaviour changes.
@@ -103,8 +106,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.4.2";
-const FILE_TAG: &str = "screenreel_v1.4.2";
+const VERSION: &str = "1.5.0";
+const FILE_TAG: &str = "screenreel_v1.5.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -2291,7 +2294,21 @@ impl Track {
 #[derive(Clone, Default)]
 /// v1.4.0: `ov` (annotations + zooms, output-frame time) and `fx` (cursor/webcam settings)
 /// live in the edit so undo/redo and save cover them.
-struct Edit { segs: Vec<Seg>, tracks: Vec<Track>, ov: Vec<Overlay>, fx: FxSettings }
+struct Edit { segs: Vec<Seg>, tracks: Vec<Track>, ov: Vec<Overlay>, fx: FxSettings,
+    /// v1.5.0: chapter markers in output-frame time; they ride along with ripple edits
+    /// (like overlays), are saved in the project and exported as chapters.
+    markers: Vec<Marker> }
+
+/// v1.5.0: a named chapter start.
+#[derive(Clone, Debug, PartialEq)]
+struct Marker { frame: u32, name: String }
+const MAX_MARKERS: usize = 999;
+
+/// One-line, pipe/control-free chapter title (<= 64 chars); empty -> "Chapter".
+fn marker_name(s: &str) -> String {
+    let t: String = s.chars().filter(|c| !c.is_control()).take(64).collect();
+    if t.trim().is_empty() { "Chapter".into() } else { t.trim().to_string() }
+}
 
 impl Edit {
     fn total(&self) -> u32 { self.segs.iter().fold(0u32, |a, s| a.saturating_add(s.len())) }
@@ -2346,6 +2363,17 @@ impl Edit {
     fn ov_remap(&mut self, m: impl Fn(u32) -> u32) {
         for o in &mut self.ov { o.start = m(o.start); o.end = m(o.end); }
         self.ov.retain(|o| o.end > o.start);
+        for k in &mut self.markers { k.frame = m(k.frame); } // v1.5.0
+    }
+
+    /// v1.5.0: chapters as exported: sorted, inside the timeline, one per frame (a cut that
+    /// squeezes several markers onto one frame keeps the first).
+    fn chapters(&self) -> Vec<(u32, String)> {
+        let total = self.total();
+        let mut v: Vec<(u32, String)> = self.markers.iter().filter(|k| k.frame < total).map(|k| (k.frame, k.name.clone())).collect();
+        v.sort_by_key(|k| k.0);
+        v.dedup_by_key(|k| k.0);
+        v
     }
 
     /// Ripple-delete output frames [a,b) from video and every audio track.
@@ -2531,6 +2559,7 @@ impl Project {
         // v1.4.0: effects + overlays
         txt += &self.edit.fx.to_line();
         for o in &self.edit.ov { txt += &o.to_line(); }
+        for k in &self.edit.markers { txt += &format!("marker={} {}\n", k.frame, marker_name(&k.name)); } // v1.5.0
         txt
     }
 
@@ -2620,6 +2649,7 @@ impl Project {
         let mut segs = Vec::new();
         let mut tdefs = Vec::new();
         let (mut ov, mut fx) = (Vec::new(), FxSettings::default());
+        let mut markers: Vec<Marker> = Vec::new(); // v1.5.0
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
@@ -2645,6 +2675,12 @@ impl Project {
                     segs.push(seg);
                 }
                 "fx" => fx = FxSettings::from_line(v),
+                "marker" => {
+                    // v1.5.0: marker=<frame> <name>
+                    if markers.len() >= MAX_MARKERS { return Err("too many markers".into()); }
+                    let (f, n) = v.split_once(' ').unwrap_or((v, ""));
+                    markers.push(Marker { frame: f.parse().map_err(|_| format!("bad marker line: {line}"))?, name: marker_name(n) });
+                }
                 "ov" => {
                     if ov.len() >= MAX_OVERLAYS { return Err("too many overlays".into()); }
                     ov.push(Overlay::from_line(v)?);
@@ -2685,9 +2721,10 @@ impl Project {
             saved.push(if canonical { Arc::downgrade(&data) } else { std::sync::Weak::new() });
             tracks.push(Track { name: sanitize_name(&name), ch, data, gain, muted });
         }
-        let mut edit = Edit { segs, tracks, ov, fx };
+        let mut edit = Edit { segs, tracks, ov, fx, markers };
         edit.normalize();
         let tot = edit.total();
+        edit.markers.retain(|k| k.frame < tot); // v1.5.0
         for o in &mut edit.ov { o.end = o.end.min(tot); }
         edit.ov.retain(|o| o.end > o.start);
         let dirty = txtname != "project.txt"; // recovered autosave: unsaved until Save
@@ -4075,6 +4112,15 @@ mod mkv {
     pub fn f64e(i: u32, x: f64) -> Vec<u8> { el(i, &x.to_be_bytes()) }
     pub fn s(i: u32, x: &str) -> Vec<u8> { el(i, x.as_bytes()) }
     pub fn cat(parts: &[Vec<u8>]) -> Vec<u8> { parts.concat() }
+    /// v1.5.0: Matroska Chapters element (one edition, one atom per chapter, ns timestamps).
+    pub fn chapters_el(ch: &[(u32, String)], fps: u32) -> Vec<u8> {
+        let atoms: Vec<Vec<u8>> = ch.iter().enumerate().map(|(i, (f, name))| {
+            let t = (*f as u128 * 1_000_000_000 / fps.max(1) as u128) as u64;
+            el(0xB6, &cat(&[uint(0x73C4, i as u64 + 1), uint(0x91, t), uint(0x98, 0), uint(0x4598, 1),
+                el(0x80, &cat(&[s(0x85, name), s(0x437C, "und")]))]))
+        }).collect();
+        el(0x1043A770, &el(0x45B9, &cat(&[uint(0x45BC, 1), cat(&atoms)])))
+    }
 }
 
 /// Background job (export, dead-air scan, compaction). Progress is 0..=1000.
@@ -4224,6 +4270,13 @@ fn export_mkv_inner(path: &Path, tmp: &Path, src: &Arc<Source>, edit: &Edit, pro
     w.write_all(&info).map_err(es)?;
     w.write_all(&tracks).map_err(es)?;
     let mut pos = tracks_p + tracks.len() as u64; // relative to seg_start
+    // v1.5.0: chapters sit before the first Cluster (demuxers read top-level elements up to there)
+    let chapters = edit.chapters();
+    if !chapters.is_empty() {
+        let c = chapters_el(&chapters, fps);
+        w.write_all(&c).map_err(es)?;
+        pos += c.len() as u64;
+    }
 
     let mut cues = Vec::new();
     let mut cache: Option<(u32, Vec<u8>)> = None;
@@ -4859,6 +4912,44 @@ impl App {
         Ok(())
     }
 
+    /// v1.5.0: M / the Marker button: add a chapter marker at the playhead, or remove the one
+    /// already there (within one frame).
+    fn op_marker_toggle(&mut self) -> Res<()> {
+        let at = self.playhead;
+        let p = self.proj.as_ref().ok_or("no project")?;
+        let near = p.edit.markers.iter().position(|k| k.frame.abs_diff(at) <= 1);
+        if near.is_none() && p.edit.markers.len() >= MAX_MARKERS { return Err("too many markers".into()); }
+        self.push_undo();
+        let p = self.proj.as_mut().ok_or("no project")?;
+        match near {
+            Some(i) => { let k = p.edit.markers.remove(i); self.status = format!("Removed marker \"{}\"", k.name); }
+            None => {
+                let n = p.edit.markers.len() + 1;
+                p.edit.markers.push(Marker { frame: at, name: format!("Chapter {n}") });
+                p.edit.markers.sort_by_key(|k| k.frame);
+                self.status = format!("Marker added at {}  (Shift+M renames)", fmt_time(at, self.fps()));
+            }
+        }
+        Ok(())
+    }
+
+    /// v1.5.0: Shift+M: rename the marker at the playhead.
+    fn op_marker_rename(&mut self, name: &str) -> Res<()> {
+        let at = self.playhead;
+        let p = self.proj.as_ref().ok_or("no project")?;
+        let i = p.edit.markers.iter().position(|k| k.frame.abs_diff(at) <= 1).ok_or("Move the playhead onto a marker first")?;
+        self.push_undo();
+        let p = self.proj.as_mut().ok_or("no project")?;
+        p.edit.markers[i].name = marker_name(name);
+        self.status = format!("Marker renamed to \"{}\"", p.edit.markers[i].name);
+        Ok(())
+    }
+
+    fn marker_at_playhead(&self) -> Option<String> {
+        let at = self.playhead;
+        self.proj.as_ref()?.edit.markers.iter().find(|k| k.frame.abs_diff(at) <= 1).map(|k| k.name.clone())
+    }
+
     fn op_insert_freeze(&mut self, secs: f64) -> Res<()> {
         if self.proj.is_none() { return Err("no project".into()); }
         let n = ((secs * self.fps() as f64).round() as u32).clamp(1, self.fps() * 600);
@@ -4972,7 +5063,7 @@ impl App {
 struct Ui {
     win: Window, rec_full: Button, rec_region: Button, fps: Choice, quality: Choice, half: CheckButton, cursor: CheckButton,
     mic: Choice, sys: CheckButton, open: Button, save: Button, exp_mkv: Button, exp_mov: Button, exp_mp4: Button, exp_wav: Button,
-    preview: Frame, play: Button, time: Frame, cut: Button, ifreeze: Button, fsecs: Spinner, freeze_sel: Button,
+    preview: Frame, play: Button, time: Frame, cut: Button, ifreeze: Button, fsecs: Spinner, freeze_sel: Button, marker: Button,
     undo: Button, redo: Button, narr: Button, fitz: Button,
     track: Choice, mute: Button, gain: HorNiceSlider, shl: Button, shr: Button, newt: Button, import: Button, replace: Button, remove: Button,
     timeline: Frame, status: Frame,
@@ -5049,6 +5140,16 @@ fn draw_timeline(app: &mut App, tl: &Frame) {
         let lbl = fmt_time((t * fps as f64).round() as u32, fps);
         // v1.3.1 FIX: drop the ".cc" suffix by length, not a fixed byte offset (H:MM:SS labels)
         draw::draw_text(if step >= 1.0 { &lbl[..lbl.len() - 3] } else { &lbl }, x + 3, y0 + 11);
+    }
+    // v1.5.0: chapter markers (flag + title in the ruler)
+    draw::set_font(Font::HelveticaBold, 10);
+    for k in p.edit.chapters() {
+        let x = fx(k.0 as f64);
+        if x < x0 - 200 || x > x0 + w { continue; }
+        draw::set_draw_color(Color::from_rgb(255, 196, 64));
+        draw::draw_yxline(x, y0, y0 + h);
+        draw::draw_rect_fill(x, y0, 6, 6, Color::from_rgb(255, 196, 64));
+        draw::draw_text(&k.1, x + 9, y0 + 20);
     }
     // Selection band
     if let Some((a, b)) = app.sel {
@@ -6468,6 +6569,30 @@ fn start_compact(app: &Shared, ui: &Ui) {
     });
 }
 
+/// v1.5.0: YouTube-style chapter list next to a video export (`<name>.chapters.txt`).
+/// YouTube wants the first chapter at 0:00, so a "Start" line is added when needed.
+fn chapters_txt(edit: &Edit, fps: u32) -> String {
+    let fps = fps.max(1);
+    let ch = edit.chapters();
+    let mut out = String::new();
+    if ch.first().map(|c| c.0 != 0).unwrap_or(false) { out += "0:00 Start\n"; }
+    for (f, name) in ch {
+        let t = f / fps;
+        out += &if t >= 3600 { format!("{}:{:02}:{:02} {name}\n", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02} {name}\n", t / 60, t % 60) };
+    }
+    out
+}
+
+fn chapters_note(path: &Path, edit: &Edit, fps: u32, kind: &str) -> String {
+    if kind == "wav" || edit.chapters().is_empty() { return String::new(); }
+    let mut n = path.as_os_str().to_owned(); n.push(".chapters.txt");
+    let n = PathBuf::from(n);
+    match std::fs::write(&n, chapters_txt(edit, fps)) {
+        Ok(()) => format!("; chapters: {}", n.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()),
+        Err(e) => format!("; chapters.txt failed: {e}"),
+    }
+}
+
 fn start_export(app: &Shared, ui: &Ui, kind: &'static str) {
     let (src, edit, base) = {
         let a = app.borrow();
@@ -6504,12 +6629,12 @@ fn start_export(app: &Shared, ui: &Ui, kind: &'static str) {
                 let _ = std::fs::remove_file(&tmp); // v1.3.1 FIX: also on MKV-phase errors
                 let enc = r?;
                 if !enc.is_empty() {
-                    return Ok(JobOut::Msg(format!("Exported {} in {:.2}s (video: {enc})", path.display(), t0.elapsed().as_secs_f64())));
+                    return Ok(JobOut::Msg(format!("Exported {} in {:.2}s (video: {enc}){}", path.display(), t0.elapsed().as_secs_f64(), chapters_note(&path, &edit, src.fps, kind))));
                 }
             }
             _ => return Err("ffmpeg not available".into()),
         }
-        Ok(JobOut::Msg(format!("Exported {} in {:.2}s", path.display(), t0.elapsed().as_secs_f64())))
+        Ok(JobOut::Msg(format!("Exported {} in {:.2}s{}", path.display(), t0.elapsed().as_secs_f64(), chapters_note(&path, &edit, src.fps, kind))))
     });
 }
 
@@ -6823,8 +6948,9 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     divider(&mut r);
     let narr = btn("● Narrate", "Re-record narration over the selection (or from the playhead)", Some(C_REC));
     let fitz = btn("⇔ Fit", "Zoom the timeline to show everything", None);
+    let marker = btn("⚑ Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
     r.fixed(&play, 84); r.fixed(&time, 156); r.fixed(&meter, 132); r.fixed(&cut, 50); r.fixed(&ifreeze, 104);
-    r.fixed(&fsecs, 54); r.fixed(&freeze_sel, 92); r.fixed(&undo, 56); r.fixed(&redo, 56); r.fixed(&narr, 96); r.fixed(&fitz, 60);
+    r.fixed(&fsecs, 54); r.fixed(&freeze_sel, 92); r.fixed(&undo, 56); r.fixed(&redo, 56); r.fixed(&narr, 96); r.fixed(&fitz, 60); r.fixed(&marker, 84);
     end_row(&mut col, r);
 
     // Row 4: track
@@ -6916,13 +7042,13 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     win.make_resizable(true);
     for mut c in [fps.clone(), quality.clone(), mic.clone(), track.clone(), speed.clone(), cam.clone(), ov_color.clone()] { c.set_color(rgb(C_PANEL)); c.set_label_size(13); c.set_text_size(13); }
     let ui = Ui { win, rec_full, rec_region, fps, quality, half, cursor, mic, sys, open, save, exp_mkv, exp_mov, exp_mp4, exp_wav,
-        preview, play, time, cut, ifreeze, fsecs, freeze_sel, undo, redo, narr, fitz, track, mute, gain, shl, shr, newt, import,
+        preview, play, time, cut, ifreeze, fsecs, freeze_sel, undo, redo, narr, fitz, marker, track, mute, gain, shl, shr, newt, import,
         replace, remove, timeline, status, new, speed, speed_mute, speed_btn, find_dead, rm_dead, compact, comp, norm, meter,
         cam, live_fx, voicefx, duck, tools, ov_color, ov_del, ov_text, ov_time, autozoom, effects };
     // Buttons should not steal Space/Enter (used as shortcuts).
     for mut b in [ui.rec_full.clone(), ui.rec_region.clone(), ui.open.clone(), ui.save.clone(), ui.exp_mkv.clone(), ui.exp_mov.clone(),
         ui.exp_mp4.clone(), ui.exp_wav.clone(), ui.play.clone(), ui.cut.clone(), ui.ifreeze.clone(), ui.freeze_sel.clone(), ui.undo.clone(),
-        ui.redo.clone(), ui.narr.clone(), ui.fitz.clone(), ui.mute.clone(), ui.shl.clone(), ui.shr.clone(), ui.newt.clone(),
+        ui.redo.clone(), ui.narr.clone(), ui.fitz.clone(), ui.marker.clone(), ui.mute.clone(), ui.shl.clone(), ui.shr.clone(), ui.newt.clone(),
         ui.import.clone(), ui.replace.clone(), ui.remove.clone(), ui.new.clone(), ui.speed_btn.clone(), ui.find_dead.clone(),
         ui.rm_dead.clone(), ui.compact.clone(), ui.comp.clone(), ui.norm.clone(), ui.voicefx.clone(), ui.duck.clone(),
         ui.ov_del.clone(), ui.ov_text.clone(), ui.ov_time.clone(), ui.autozoom.clone(), ui.effects.clone()] { b.clear_visible_focus(); }
@@ -7005,6 +7131,19 @@ fn handle_key(a: &Shared, u: &Ui) -> bool {
             Ok(())
         }
         (false, k) if k == Key::from_char('f') => { let v = u.fsecs.value(); s.op_insert_freeze(v) }
+        (false, k) if k == Key::from_char('m') || k == Key::from_char('M') => {
+            // v1.5.0: M toggles a chapter marker at the playhead; Shift+M renames it
+            if app::event_state().contains(Shortcut::Shift) {
+                let cur = s.marker_at_playhead();
+                drop(s);
+                if let Some(cur) = cur {
+                    if let Some(n) = dialog::input_default("Chapter title:", &cur) { let mut s = a.borrow_mut(); let r = s.op_marker_rename(&n); if let Err(e) = r { s.status = e; } }
+                } else { a.borrow_mut().status = "Move the playhead onto a marker first".into(); }
+                refresh(a, u);
+                return true;
+            }
+            s.op_marker_toggle()
+        }
         (true, k) if k == Key::from_char('z') => { s.op_undo(false); Ok(()) }
         (true, k) if k == Key::from_char('y') => { s.op_undo(true); Ok(()) }
         (true, k) if k == Key::from_char('s') => s.save_project().map(|_| { s.status = "Project saved".into(); }),
@@ -7240,6 +7379,7 @@ fn wire(app: &Shared, ui: &Ui) {
     // Transport + edit
     cb!(ui.play, |a, u| { let mut s = a.borrow_mut(); let p = !s.play.playing.load(Relaxed); s.set_playing(p); });
     cb!(ui.cut, |a, u| { let r = a.borrow_mut().op_cut(); report(a, r); });
+    cb!(ui.marker, |a, u| { let r = a.borrow_mut().op_marker_toggle(); report(a, r); });
     cb!(ui.ifreeze, |a, u| { let secs = u.fsecs.value(); let r = a.borrow_mut().op_insert_freeze(secs); report(a, r); });
     cb!(ui.freeze_sel, |a, u| { let r = a.borrow_mut().op_freeze_sel(); report(a, r); });
     cb!(ui.undo, |a, u| { a.borrow_mut().op_undo(false); });
@@ -7564,11 +7704,12 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         for ext in MEDIA_EXTS { if dir.join(format!("frames.{ext}")).exists() { std::fs::copy(dir.join(format!("frames.{ext}")), pd.join(format!("frames.{ext}"))).map_err(es)?; } }
         let ps = Arc::new(Source::open(&pd, dims.0, dims.1, fps)?);
         let tr = Track { name: "Voice".into(), ch: 1, data: Arc::new(vec![100i16; n as usize * spf]), gain: 1.0, muted: false };
-        let mut pr = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: n }], tracks: vec![tr], ov: ov_all.clone(), fx: fxs }, src: ps, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
+        let mut pr = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: n }], tracks: vec![tr], ov: ov_all.clone(), fx: fxs, markers: vec![Marker { frame: 5, name: "Intro".into() }, Marker { frame: n - 2, name: "The end".into() }] }, src: ps, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
         pr.save()?;
         let l = Project::load(&pd)?;
         assert_eq!(l.edit.ov, ov_all.iter().filter(|o| o.start < n).cloned().map(|mut o| { o.end = o.end.min(n); o }).collect::<Vec<_>>());
         assert_eq!(l.edit.fx, fxs);
+        assert_eq!(l.edit.markers, pr.edit.markers, "markers must survive save/load"); // v1.5.0
         assert!(!has_newer_autosave(&pd));
         thread::sleep(Duration::from_millis(20));
         pr.edit.ov.truncate(2);
@@ -7808,6 +7949,22 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             assert_eq!(d.tracks[0].frames(), d.total() as usize * spf);
         }
     }
+    // --- v1.5.0: markers ride along with ripple edits; one chapter per frame; text list
+    {
+        let mut m = Edit { segs: vec![Seg::Src { start: 0, len: 100 }], ..Default::default() };
+        m.markers = vec![Marker { frame: 10, name: "a".into() }, Marker { frame: 40, name: "b".into() }, Marker { frame: 70, name: "c".into() }, Marker { frame: 99, name: "end".into() }];
+        m.cut(20, 50, spf);                       // b collapses to the cut point, c shifts left
+        assert_eq!(m.chapters().iter().map(|c| c.0).collect::<Vec<_>>(), vec![10, 20, 40, 69]);
+        m.cut(0, 60, spf);                        // everything before 60 gone; later markers clamp/drop
+        assert!(m.chapters().iter().all(|c| c.0 < m.total()), "chapter beyond the timeline");
+        let mut m2 = Edit { segs: vec![Seg::Src { start: 0, len: 100 }], ..Default::default() };
+        m2.markers = vec![Marker { frame: 3, name: "x".into() }, Marker { frame: 3, name: "dup".into() }, Marker { frame: 50, name: "y".into() }];
+        m2.insert_freeze(10, 5, spf);
+        assert_eq!(m2.chapters().iter().map(|c| c.0).collect::<Vec<_>>(), vec![3, 55], "dup frames collapse, later ones shift");
+        assert_eq!(chapters_txt(&m2, 10), "0:00 Start\n0:00 x\n0:05 y\n", "text list must start at 0:00");
+        assert_eq!(marker_name("  \u{7}\n "), "Chapter");
+        println!("markers: ripple remap, dedup, clamp, text list ok");
+    }
     let mut p = Project { src: src.clone(), edit: e.clone(), undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
     p.save()?;
     let mut p2 = Project::load(&dir)?;
@@ -7896,6 +8053,26 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             assert!(probe.starts_with("h264") && nf == p2.edit.total(), "MP4 frames {nf} != {}", p2.edit.total());
         }
         println!("ffmpeg: MOV remux ok, cancel kills the child and removes output");
+        // v1.5.0: chapters reach MKV and the remuxed MOV (ffprobe reads them back)
+        let fp_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+        let fp = Some(ff.with_file_name(fp_name)).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from(fp_name));
+        let mut pc = p2.edit.clone();
+        let half = pc.total() / 2;
+        pc.markers = vec![Marker { frame: 4, name: "Intro".into() }, Marker { frame: half, name: "Middle part".into() }];
+        let (cmkv, cmov) = (out.join("selftest_chap.mkv"), out.join("selftest_chap.mov"));
+        export_mkv(&cmkv, &src, &pc, &AtomicU32::new(0), &AtomicBool::new(false), (0, 1000))?;
+        ffmpeg_convert(&ff, &cmkv, &cmov, true, dur_us, &pg, &AtomicBool::new(false), (500, 1000))?;
+        for f in [&cmkv, &cmov] {
+            let o = std::process::Command::new(&fp).args(["-v", "error", "-show_chapters", "-of", "csv=p=0"]).arg(f).output().map_err(es)?;
+            let t = String::from_utf8_lossy(&o.stdout).to_string();
+            if t.trim().is_empty() && !o.status.success() { println!("ffprobe unavailable; skipping chapter read-back for {}", f.display()); continue; }
+            assert!(t.contains("Intro") && t.contains("Middle part"), "chapters missing in {}: {t}", f.display());
+            // QuickTime chapter tracks always begin at 0 (format limit), so the exact first
+            // start is only checked for MKV; the 2nd chapter must be right in both.
+            let secs = if f == &cmkv { 4.0 / fps as f64 } else { half as f64 / fps as f64 };
+            assert!(t.contains(&format!("{secs:.3}")) || t.contains(&format!("{secs:.2}")), "chapter 1 time wrong in {}: {t}", f.display());
+        }
+        println!("chapters: MKV + MOV carry Intro / Middle part with correct times");
     }
     let (ch, d) = decode_audio(&out.join("selftest.wav"))?;
     assert_eq!(ch, 2);
