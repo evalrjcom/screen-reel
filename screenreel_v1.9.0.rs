@@ -465,10 +465,10 @@ impl InputShared {
 // So typed text and passwords cannot be reconstructed. Captions live in the project file as
 // editable items (Effects... can hide or delete them).
 
-const MOD_CTRL: u8 = 1;
-const MOD_ALT: u8 = 2;
-const MOD_SHIFT: u8 = 4;
-const MOD_SUPER: u8 = 8;
+const KMOD_CTRL: u8 = 1;
+const KMOD_ALT: u8 = 2;
+const KMOD_SHIFT: u8 = 4;
+const KMOD_SUPER: u8 = 8;
 const MAX_KEYCAPS: usize = 2000;
 
 /// One shortcut caption, in output-frame time (rides along with ripple edits like markers).
@@ -477,12 +477,12 @@ struct KeyCap { frame: u32, text: String }
 
 /// "Ctrl+Shift+S". `None` unless Ctrl, Alt or Super is held (so typing is never captured).
 fn chord_label(mods: u8, key: &str) -> Option<String> {
-    if mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 || key.is_empty() { return None; }
+    if mods & (KMOD_CTRL | KMOD_ALT | KMOD_SUPER) == 0 || key.is_empty() { return None; }
     let mut s = String::with_capacity(24);
-    if mods & MOD_SUPER != 0 { s += if cfg!(windows) { "Win+" } else { "Super+" }; }
-    if mods & MOD_CTRL != 0 { s += "Ctrl+"; }
-    if mods & MOD_ALT != 0 { s += "Alt+"; }
-    if mods & MOD_SHIFT != 0 { s += "Shift+"; }
+    if mods & KMOD_SUPER != 0 { s += if cfg!(windows) { "Win+" } else { "Super+" }; }
+    if mods & KMOD_CTRL != 0 { s += "Ctrl+"; }
+    if mods & KMOD_ALT != 0 { s += "Alt+"; }
+    if mods & KMOD_SHIFT != 0 { s += "Shift+"; }
     s += key;
     Some(s)
 }
@@ -572,13 +572,13 @@ mod inp {
             if btn & !prev_btn != 0 { latch |= EV_CLICK as u32 | (btn & !prev_btn & (EV_LDOWN | EV_RDOWN) as u32); }
             prev_btn = btn;
             let want = sh.want_keys.load(Relaxed);
-            let mods = (if mask & 0x4 != 0 { MOD_CTRL } else { 0 }) | (if mask & 0x8 != 0 { MOD_ALT } else { 0 })
-                | (if mask & 0x1 != 0 { MOD_SHIFT } else { 0 }) | (if mask & 0x40 != 0 { MOD_SUPER } else { 0 });
+            let mods = (if mask & 0x4 != 0 { KMOD_CTRL } else { 0 }) | (if mask & 0x8 != 0 { KMOD_ALT } else { 0 })
+                | (if mask & 0x1 != 0 { KMOD_SHIFT } else { 0 }) | (if mask & 0x40 != 0 { KMOD_SUPER } else { 0 });
             for (i, (&now, &was)) in k.keys.iter().zip(prev.iter()).enumerate() {
                 let down = now & !was;
                 if down != 0 && (0..8).any(|b| down & (1 << b) != 0 && !is_mod[i * 8 + b]) { latch |= EV_KEY as u32; }
                 // v1.9.0: whitelisted chord (modifier held) only; never plain typing
-                if want && down != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) != 0 {
+                if want && down != 0 && mods & (KMOD_CTRL | KMOD_ALT | KMOD_SUPER) != 0 {
                     for b in 0..8usize {
                         let code = i * 8 + b;
                         if down & (1 << b) == 0 || is_mod[code] || code < kmin as usize { continue; }
@@ -631,14 +631,14 @@ mod inp {
             // types @ { } \ on many layouts, so any chord while it is held is ignored.
             let want = sh.want_keys.load(Relaxed);
             let altgr = down(VK_RMENU);
-            let mods = (if down(VK_LCONTROL) || down(VK_RCONTROL) { MOD_CTRL } else { 0 }) | (if down(VK_LMENU) { MOD_ALT } else { 0 })
-                | (if down(VK_LSHIFT) || down(VK_RSHIFT) { MOD_SHIFT } else { 0 }) | (if down(VK_LWIN) || down(VK_RWIN) { MOD_SUPER } else { 0 });
+            let mods = (if down(VK_LCONTROL) || down(VK_RCONTROL) { KMOD_CTRL } else { 0 }) | (if down(VK_LMENU) { KMOD_ALT } else { 0 })
+                | (if down(VK_LSHIFT) || down(VK_RSHIFT) { KMOD_SHIFT } else { 0 }) | (if down(VK_LWIN) || down(VK_RWIN) { KMOD_SUPER } else { 0 });
             for vk in 8u16..0xFF {
                 if skip(vk) { continue; }
                 let d = down(vk);
                 if d && !prev[vk as usize] {
                     latch |= EV_KEY as u32;
-                    if want && !altgr && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) != 0 {
+                    if want && !altgr && mods & (KMOD_CTRL | KMOD_ALT | KMOD_SUPER) != 0 {
                         if let Some(l) = vk_name(vk).and_then(|n| chord_label(mods, &n)) { sh.push_chord(l); }
                     }
                 }
@@ -8490,11 +8490,11 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
     }
     // v1.9.0: shortcut captions: chord rules, remap on cut, render window, save format
     {
-        assert_eq!(chord_label(MOD_CTRL, "S").as_deref(), Some("Ctrl+S"));
-        assert_eq!(chord_label(MOD_CTRL | MOD_SHIFT | MOD_ALT, "Left").as_deref(), Some("Ctrl+Alt+Shift+Left"));
-        assert_eq!(chord_label(MOD_SUPER, "D").as_deref(), Some(if cfg!(windows) { "Win+D" } else { "Super+D" }));
+        assert_eq!(chord_label(KMOD_CTRL, "S").as_deref(), Some("Ctrl+S"));
+        assert_eq!(chord_label(KMOD_CTRL | KMOD_SHIFT | KMOD_ALT, "Left").as_deref(), Some("Ctrl+Alt+Shift+Left"));
+        assert_eq!(chord_label(KMOD_SUPER, "D").as_deref(), Some(if cfg!(windows) { "Win+D" } else { "Super+D" }));
         assert_eq!(chord_label(0, "A"), None, "plain typing must never be captured");
-        assert_eq!(chord_label(MOD_SHIFT, "A"), None, "capital letters must never be captured");
+        assert_eq!(chord_label(KMOD_SHIFT, "A"), None, "capital letters must never be captured");
         assert_eq!(keysym_name(0x73).as_deref(), Some("S"));
         assert_eq!(keysym_name(0xffc2).as_deref(), Some("F5"));
         assert_eq!(keysym_name(0x40), None, "symbols outside the whitelist are ignored");
