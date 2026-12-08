@@ -1,12 +1,12 @@
-# ScreenReel v1.7.0 — User & Developer Guide
+# ScreenReel v1.8.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.7.0.rs` (single file, about 8,250 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.7.0.sh` |
-| CI | `.github/workflows/screenreel_v1.7.0.yml` |
+| Source | `screenreel_v1.8.0.rs` (single file, about 8,450 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.8.0.sh` |
+| CI | `.github/workflows/screenreel_v1.8.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -37,7 +37,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Compact project | Rewrites the recording so it keeps only the frames your edit uses. Cut footage and dead air stop taking disk space. |
 | Narration re-record | Plays the video and records the mic over the selection (or from the playhead to the end), replacing that part of the track. |
 | Audio tracks | Add, swap, remove, mute, set gain (0–200 %) and nudge by ±1 frame. Imports WAV, MP3, FLAC, OGG, M4A/AAC and the audio from MP4, MKV or MOV files. |
-| Export | **MKV**: instant, no video re-encode. **MOV**: lossless remux through ffmpeg. **MP4**: H.264 re-encode through ffmpeg, on the GPU when available. **WAV**: the audio mix. |
+| Export | **MKV**: instant, no video re-encode. **MOV**: lossless remux through ffmpeg. **MP4**: H.264 re-encode through ffmpeg, on the GPU when available. **GIF** (v1.8.0): the selected range as an animated GIF through ffmpeg. **WAV**: the audio mix. |
 | Projects | **New**, **Open…** and **Save**. Saved as a folder you can reopen. Undo/redo keeps up to 64 steps (fewer on very long tracks; see §8). |
 
 ### Why edits and exports never re-encode the video
@@ -57,7 +57,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.7.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.7.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.8.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.8.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -109,7 +109,7 @@ All controls sit in one dock under the video preview. The preview takes the rest
 |---|---|
 | **RECORD** | ● Record Screen, ● Record Region, fps, quality, Half-res, Cursor, Webcam |
 | **AUDIO IN** | mic, System audio, Live voice FX |
-| **PROJECT · EXPORT** | New, Open…, Save, then MKV · instant, MOV · lossless, MP4 · H.264, WAV · audio mix |
+| **PROJECT · EXPORT** | New, Open…, Save, then MKV · instant, MOV · lossless, MP4 · H.264, GIF · selection, WAV · audio mix |
 | **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit, + Marker |
 | **TRACK** | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove, **Opto compressor…**, **Voice FX…** |
 | **TOOLS** | **Normalize levels…**, **Auto-duck…**, Speed (picker, Mute audio, » Speed up sel.), Find dead air…, Remove dead air, Compact… |
@@ -330,6 +330,15 @@ It is lossless: the JPEG bytes are copied. The edit is flattened to one blue seg
 
 ### Chapters (v1.5.0)
 If the project has markers, MKV exports carry them as Matroska chapters. MOV and MP4 get them through ffmpeg (QuickTime chapter tracks always start at 0:00, so the first chapter starts there even if its marker is later). Every video export also writes `<file>.chapters.txt` next to it, in the list format YouTube reads from a video description (`0:00 Intro`). A `0:00 Start` line is added if the first marker isn't at the very start. YouTube needs at least three chapters, each at least 10 seconds long.
+
+### GIF · selection (v1.8.0)
+
+Drag a range on the timeline and click **GIF · selection**. With no selection, the whole timeline is used. A small dialog asks for the **maximum width** (480, 640, 800 or 1024 px; a smaller recording is never upscaled) and the **frame rate** (10, 15 or 20 fps), then for a file name. The GIF loops forever and has no audio. Annotations, zooms, cursor effects and the webcam picture-in-picture inside the range are rendered into it, exactly as in an MP4 export.
+
+- **Colour quality:** ffmpeg runs twice. The first pass builds one optimal 256-colour palette for the whole clip (`palettegen`, difference-weighted so moving areas get the colours they need). The second pass dithers every frame against it (`paletteuse`, Bayer dither, changed-rectangle updates). That avoids the banding and flicker of a one-pass GIF, and it never holds the whole clip in memory.
+- **Limit:** 60 seconds. Longer ranges are refused with a hint to select a shorter one, because GIFs grow very quickly (a 60 s, 640 px, 15 fps GIF of a busy screen can pass 50 MB). For longer clips use MP4.
+- **Size tips:** lower the width first (file size falls with the square of it), then the frame rate. Static screens (slides, terminals) compress far better than video footage.
+- Like MOV/MP4 it needs ffmpeg (see below), writes to a `.part` file renamed only on success, shows progress and can be cancelled. It does not write a chapters file.
 
 ### GPU encoding for MP4 (v1.4.0)
 
@@ -665,6 +674,11 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 ---
 
 ## 9. Changelog
+
+**1.8.0** (2026-12-08), GIF export of a selected range:
+- New: **GIF · selection** export button. Exports the timeline selection (or the whole timeline), up to 60 s, as a looping animated GIF with a width cap (480/640/800/1024, never upscales) and 10/15/20 fps. Two-pass ffmpeg palette (`palettegen` + `paletteuse`) for clean colours without holding the clip in memory. Effects inside the range are rendered into it
+- Internal: the body of `ffmpeg_run` is now the shared `ffmpeg_exec` (any inputs, any argument lists; `.part` + rename, cancel, bounded stderr, progress mapping), used by MOV, MP4 and GIF alike. New `gif_edit` slices the edit to a range (silent, overlays and markers remapped by `cut`)
+- `--selftest` adds a GIF check when ffmpeg is installed: the sliced edit has exactly the selected frames, the output starts with `GIF89a`, respects the width cap and finishes progress, the palette temp file is removed, and a cancelled or failed GIF leaves an existing file of that name intact
 
 **1.7.0** (2026-12-08), steadier Auto zoom camera:
 - Improved: the zoom camera now uses a **dead zone** (it doesn't move while the pointer stays within the middle 45 % of the view), looks 0.2 s ahead and eases with a critically damped spring (no overshoot), and **the pointer is guaranteed to stay inside the zoomed frame**. The v1.4 camera averaged the pointer over ±0.6 s: it lagged, drifted on small movements, and a fast pointer could leave the view

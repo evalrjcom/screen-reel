@@ -1,5 +1,5 @@
-//! ScreenReel v1.7.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.7.0.rs
+//! ScreenReel v1.8.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.8.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,10 @@
 //!
 //! Changelog
 //! ---------
+//! 1.8.0  GIF export of the timeline selection (or the whole timeline, max 60 s): two-pass
+//!        ffmpeg palette (palettegen + paletteuse) for clean colours without holding the clip
+//!        in memory; width cap (never upscales) and 10/15/20 fps; atomic `.part` write.
+//!        `ffmpeg_run` body became the shared `ffmpeg_exec`.
 //! 1.7.0  Steadier Auto zoom camera: dead zone + 0.2 s look-ahead + critically damped spring
 //!        (`follow_path`); the pointer is guaranteed to stay in the zoomed view. "+ Marker"
 //!        label is plain ASCII.
@@ -112,8 +116,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.7.0";
-const FILE_TAG: &str = "screenreel_v1.7.0";
+const VERSION: &str = "1.8.0";
+const FILE_TAG: &str = "screenreel_v1.8.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -4621,15 +4625,23 @@ fn ffmpeg_convert(exe: &Path, input: &Path, output: &Path, lossless_remux: bool,
 #[allow(clippy::too_many_arguments)]
 fn ffmpeg_run(exe: &Path, input: &Path, output: &Path, h264: Option<&str>, dur_us: u64,
               progress: &AtomicU32, cancel: &AtomicBool, span: (u32, u32)) -> Res<()> {
+    let (pre, v) = h264.map(h264_args).unwrap_or_default();
+    let post: Vec<&str> = if h264.is_none() { vec!["-c", "copy", "-f", "mov"] }
+        else { v.iter().copied().chain(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]).collect() };
+    ffmpeg_exec(exe, &[input], &pre, &post, output, dur_us, progress, cancel, span)
+}
+
+/// v1.8.0: the shared ffmpeg runner (was the body of `ffmpeg_run`): `pre` goes before the
+/// inputs, `post` before the output. Writes `<output>.part` and renames on success, reaps the
+/// child, keeps a bounded stderr tail, polls `cancel`, and maps `-progress` onto `span`.
+#[allow(clippy::too_many_arguments)]
+fn ffmpeg_exec(exe: &Path, inputs: &[&Path], pre: &[&str], post: &[&str], output: &Path, dur_us: u64,
+               progress: &AtomicU32, cancel: &AtomicBool, span: (u32, u32)) -> Res<()> {
     use std::io::BufRead;
     let mut c = ffmpeg_cmd(exe);
-    let (pre, v) = h264.map(h264_args).unwrap_or_default();
-    c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"]).args(&pre).arg("-i").arg(input);
-    if h264.is_none() {
-        c.args(["-c", "copy", "-f", "mov"]);
-    } else {
-        c.args(&v).args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4"]);
-    }
+    c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-y"]).args(pre);
+    for i in inputs { c.arg("-i").arg(i); }
+    c.args(post);
     // v1.4.1 FIX: ffmpeg writes to a temp file renamed over `output` only on success.
     // v1.4.0 wrote `output` in place with -y and deleted it on failure or cancel, so a failed
     // re-export destroyed the user's previous good file of the same name.
@@ -4688,6 +4700,51 @@ fn ffmpeg_run(exe: &Path, input: &Path, output: &Path, h264: Option<&str>, dur_u
     std::fs::rename(&part, output).map_err(|e| { let _ = std::fs::remove_file(&part); format!("{}: {e}", output.display()) })?;
     progress.store(span.1, Relaxed);
     Ok(())
+}
+
+/// v1.8.0: GIF options. `width` is a cap (never upscales), `fps` is the GIF frame rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GifCfg { width: u32, fps: u32 }
+const GIF_WIDTHS: [u32; 4] = [480, 640, 800, 1024];
+const GIF_FPS: [u32; 3] = [10, 15, 20];
+/// Longest GIF we will make: beyond this the files reach hundreds of MB and browsers choke.
+const GIF_MAX_SECS: u32 = 60;
+
+/// Filter chain shared by both passes (so the palette matches the frames it colours).
+fn gif_chain(cfg: GifCfg) -> String {
+    // `\,` escapes the comma inside min() so the filtergraph parser keeps it in the expression
+    format!("fps={},scale=min({}\\,iw):-2:flags=lanczos", cfg.fps.clamp(1, 50), cfg.width.clamp(64, 4096))
+}
+
+/// Two-pass GIF: pass 1 builds one optimal palette for the whole clip, pass 2 dithers every
+/// frame against it. A single-graph `split`+`palettegen` would hold the entire clip in memory,
+/// so the clip is read twice instead (MJPEG decodes quickly).
+#[allow(clippy::too_many_arguments)]
+fn ffmpeg_gif(exe: &Path, input: &Path, output: &Path, cfg: GifCfg, dur_us: u64,
+              progress: &AtomicU32, cancel: &AtomicBool, span: (u32, u32)) -> Res<()> {
+    let pal = output.with_extension("srpal.png");
+    let mid = span.0 + (span.1 - span.0) / 3; // palette pass is the cheaper third
+    let chain = gif_chain(cfg);
+    let r = (|| {
+        ffmpeg_exec(exe, &[input], &[], &["-an", "-vf", &format!("{chain},palettegen=stats_mode=diff"), "-frames:v", "1", "-f", "image2", "-update", "1"],
+                    &pal, dur_us, progress, cancel, (span.0, mid))?;
+        ffmpeg_exec(exe, &[input, &pal], &[], &["-an", "-lavfi", &format!("[0:v]{chain}[x];[x][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle"),
+                    "-loop", "0", "-f", "gif"], output, dur_us, progress, cancel, (mid, span.1))
+    })();
+    let _ = std::fs::remove_file(&pal);
+    r
+}
+
+/// The part of the edit that becomes the GIF: output frames [a,b), silent, without the audio
+/// work of a normal cut. Overlays, zooms and cursor effects ride along via `cut`.
+fn gif_edit(edit: &Edit, a: u32, b: u32, spf: usize) -> Edit {
+    let mut e = edit.clone();
+    e.tracks.clear(); // GIF has no audio: skip cutting the sample buffers
+    let total = e.total();
+    let b = b.min(total);
+    if b < total { e.cut(b, total, spf); }
+    if a > 0 && a < b { e.cut(0, a, spf); }
+    e
 }
 
 // =====================================================================================
@@ -5125,7 +5182,7 @@ impl App {
 #[derive(Clone)]
 struct Ui {
     win: Window, rec_full: Button, rec_region: Button, fps: Choice, quality: Choice, half: CheckButton, cursor: CheckButton,
-    mic: Choice, sys: CheckButton, open: Button, save: Button, exp_mkv: Button, exp_mov: Button, exp_mp4: Button, exp_wav: Button,
+    mic: Choice, sys: CheckButton, open: Button, save: Button, exp_mkv: Button, exp_mov: Button, exp_mp4: Button, exp_gif: Button, exp_wav: Button,
     preview: Frame, play: Button, time: Frame, cut: Button, ifreeze: Button, fsecs: Spinner, freeze_sel: Button, marker: Button,
     undo: Button, redo: Button, narr: Button, fitz: Button,
     track: Choice, mute: Button, gain: HorNiceSlider, shl: Button, shr: Button, newt: Button, import: Button, replace: Button, remove: Button,
@@ -5875,8 +5932,8 @@ fn refresh(app: &Shared, ui: &Ui) {
     for b in [&mut ui.save, &mut ui.ifreeze, &mut ui.play, &mut ui.newt, &mut ui.import, &mut ui.fitz] { if has && !busy { b.activate() } else { b.deactivate() } }
     for b in [&mut ui.exp_mkv, &mut ui.exp_wav] { if has && total > 0 && !busy { b.activate() } else { b.deactivate() } }
     // MOV/MP4 stay clickable without ffmpeg: the click explains how to get/locate it.
-    for b in [&mut ui.exp_mov, &mut ui.exp_mp4] { if has && total > 0 && !busy { b.activate() } else { b.deactivate() } }
-    for b in [&mut ui.exp_mov, &mut ui.exp_mp4] { b.set_label_color(if a.ffmpeg.is_some() { Color::Foreground } else { Color::from_rgb(120, 120, 120) }); }
+    for b in [&mut ui.exp_mov, &mut ui.exp_mp4, &mut ui.exp_gif] { if has && total > 0 && !busy { b.activate() } else { b.deactivate() } }
+    for b in [&mut ui.exp_mov, &mut ui.exp_mp4, &mut ui.exp_gif] { b.set_label_color(if a.ffmpeg.is_some() { Color::Foreground } else { Color::from_rgb(120, 120, 120) }); }
     // New/Open are refused while recording/narrating/exporting (checked again in the callback)
     for b in [&mut ui.new, &mut ui.open] { if a.rec.is_none() && !a.rec_pending && !busy { b.activate() } else { b.deactivate() } }
     if has && a.sel.is_some() && !busy { ui.speed_btn.activate() } else { ui.speed_btn.deactivate() }
@@ -6646,6 +6703,62 @@ fn start_dead_scan(app: &Shared, ui: &Ui) {
     });
 }
 
+/// v1.8.0: GIF options (size cap + frame rate) with a live length/size hint.
+fn gif_dialog(secs: f64) -> Option<GifCfg> {
+    let mut w = Window::default().with_size(440, 220).with_label("Export GIF");
+    dlg_title(440, "Export GIF");
+    dlg_info(38, 440, 36, &format!("{secs:.1} s of video, silent, looping. Smaller width and lower fps give much smaller files."));
+    Frame::new(16, 86, 124, 26, "Max width (px)").with_align(Align::Left | Align::Inside);
+    let mut wc = Choice::new(140, 86, 284, 26, None);
+    for v in GIF_WIDTHS { wc.add_choice(&format!("{v}")); }
+    wc.set_color(rgb(C_PANEL)); wc.set_value(1);
+    Frame::new(16, 120, 124, 26, "Frame rate").with_align(Align::Left | Align::Inside);
+    let mut fc = Choice::new(140, 120, 284, 26, None);
+    for v in GIF_FPS { fc.add_choice(&format!("{v}")); }
+    fc.set_color(rgb(C_PANEL)); fc.set_value(1);
+    let mut cancel = btn("Cancel", "", None); cancel.resize(202, 170, 100, 32);
+    let mut ok = btn("Export", "", Some(C_FX)); ok.resize(312, 170, 112, 32);
+    if run_modal(&mut w, &mut [(cancel, 0), (ok, 1)]) != 1 { return None; }
+    Some(GifCfg { width: GIF_WIDTHS[wc.value().max(0) as usize % GIF_WIDTHS.len()], fps: GIF_FPS[fc.value().max(0) as usize % GIF_FPS.len()] })
+}
+
+/// v1.8.0: export the timeline selection (or the whole timeline when nothing is selected) as
+/// an animated GIF.
+fn start_gif_export(app: &Shared, ui: &Ui) {
+    let (src, edit, base, sel) = {
+        let a = app.borrow();
+        let Some(p) = &a.proj else { return };
+        if a.job.is_some() { return; }
+        (p.src.clone(), p.edit.clone(), p.src.dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or("export".into()), a.sel)
+    };
+    app.borrow_mut().set_playing(false);
+    let total = edit.total();
+    let (a0, b0) = match sel { Some((a, b)) if b > a => (a.min(total), b.min(total)), _ => (0, total) };
+    if b0 <= a0 { return; }
+    let fps = src.fps.max(1);
+    let secs = (b0 - a0) as f64 / fps as f64;
+    if secs > GIF_MAX_SECS as f64 {
+        alert(&format!("That is {secs:.0} s. GIFs are limited to {GIF_MAX_SECS} s (they get huge).\nDrag a shorter range on the timeline first, or export MP4."));
+        return;
+    }
+    let Some(ff) = ensure_ffmpeg(app) else { refresh(app, ui); return };
+    let Some(cfg) = gif_dialog(secs) else { return };
+    let Some(path) = choose_file("Export GIF", "GIF image\t*.gif", Some(&format!("{base}.gif"))) else { return };
+    let path = with_ext(path, "gif");
+    let sub = gif_edit(&edit, a0, b0, src.spf());
+    let dur_us = sub.total() as u64 * 1_000_000 / fps as u64;
+    spawn_job(app, ui, "Exporting GIF", move |pg, cc| {
+        let t0 = Instant::now();
+        let tmp = path.with_extension("srtmp.mkv");
+        let r = export_mkv(&tmp, &src, &sub, pg, cc, (0, 400))
+            .and_then(|_| ffmpeg_gif(&ff, &tmp, &path, cfg, dur_us, pg, cc, (400, 1000)));
+        let _ = std::fs::remove_file(&tmp);
+        r?;
+        let kb = std::fs::metadata(&path).map(|m| m.len() / 1024).unwrap_or(0);
+        Ok(JobOut::Msg(format!("Exported {} ({:.1} s, {} KB) in {:.2}s", path.display(), dur_us as f64 / 1e6, kb, t0.elapsed().as_secs_f64())))
+    });
+}
+
 fn start_compact(app: &Shared, ui: &Ui) {
     {
         let a = app.borrow();
@@ -7015,9 +7128,10 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     let exp_mkv = btn("MKV · instant", "Matroska, no re-encode: exports at disk speed, zero quality loss", Some(C_ACCENT));
     let exp_mov = btn("MOV · lossless", "QuickTime via ffmpeg -c copy (no re-encode). Needs ffmpeg.", Some(C_ACCENT));
     let exp_mp4 = btn("MP4 · H.264", "H.264 + AAC for upload sites (re-encodes). Needs ffmpeg.", Some(C_ACCENT));
+    let exp_gif = btn("GIF · selection", "Animated GIF of the selected range (or the whole timeline if nothing is selected). Max 60 s. Needs ffmpeg.", Some(C_ACCENT));
     let exp_wav = btn("WAV · audio mix", "The stereo mix of all unmuted tracks", Some(C_ACCENT));
     r.fixed(&new, 70); r.fixed(&open, 80); r.fixed(&save, 70);
-    r.fixed(&exp_mkv, 120); r.fixed(&exp_mov, 124); r.fixed(&exp_mp4, 116); r.fixed(&exp_wav, 130);
+    r.fixed(&exp_mkv, 120); r.fixed(&exp_mov, 124); r.fixed(&exp_mp4, 116); r.fixed(&exp_gif, 116); r.fixed(&exp_wav, 130);
     end_row(&mut col, r);
 
     // Row 3: transport + edit
@@ -7137,13 +7251,13 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     win.end();
     win.make_resizable(true);
     for mut c in [fps.clone(), quality.clone(), mic.clone(), track.clone(), speed.clone(), cam.clone(), ov_color.clone()] { c.set_color(rgb(C_PANEL)); c.set_label_size(13); c.set_text_size(13); }
-    let ui = Ui { win, rec_full, rec_region, fps, quality, half, cursor, mic, sys, open, save, exp_mkv, exp_mov, exp_mp4, exp_wav,
+    let ui = Ui { win, rec_full, rec_region, fps, quality, half, cursor, mic, sys, open, save, exp_mkv, exp_mov, exp_mp4, exp_gif, exp_wav,
         preview, play, time, cut, ifreeze, fsecs, freeze_sel, undo, redo, narr, fitz, marker, track, mute, gain, shl, shr, newt, import,
         replace, remove, timeline, status, new, speed, speed_mute, speed_btn, find_dead, rm_dead, compact, comp, norm, meter,
         cam, live_fx, voicefx, duck, tools, ov_color, ov_del, ov_text, ov_time, autozoom, effects };
     // Buttons should not steal Space/Enter (used as shortcuts).
     for mut b in [ui.rec_full.clone(), ui.rec_region.clone(), ui.open.clone(), ui.save.clone(), ui.exp_mkv.clone(), ui.exp_mov.clone(),
-        ui.exp_mp4.clone(), ui.exp_wav.clone(), ui.play.clone(), ui.cut.clone(), ui.ifreeze.clone(), ui.freeze_sel.clone(), ui.undo.clone(),
+        ui.exp_mp4.clone(), ui.exp_gif.clone(), ui.exp_wav.clone(), ui.play.clone(), ui.cut.clone(), ui.ifreeze.clone(), ui.freeze_sel.clone(), ui.undo.clone(),
         ui.redo.clone(), ui.narr.clone(), ui.fitz.clone(), ui.marker.clone(), ui.mute.clone(), ui.shl.clone(), ui.shr.clone(), ui.newt.clone(),
         ui.import.clone(), ui.replace.clone(), ui.remove.clone(), ui.new.clone(), ui.speed_btn.clone(), ui.find_dead.clone(),
         ui.rm_dead.clone(), ui.compact.clone(), ui.comp.clone(), ui.norm.clone(), ui.voicefx.clone(), ui.duck.clone(),
@@ -7471,6 +7585,7 @@ fn wire(app: &Shared, ui: &Ui) {
     }
     cb!(ui.exp_mov, |a, u| { start_export(a, u, "mov"); });
     cb!(ui.exp_mp4, |a, u| { start_export(a, u, "mp4"); });
+    cb!(ui.exp_gif, |a, u| { start_gif_export(a, u); });
     cb!(ui.exp_wav, |a, u| { start_export(a, u, "wav"); });
     // Transport + edit
     cb!(ui.play, |a, u| { let mut s = a.borrow_mut(); let p = !s.play.playing.load(Relaxed); s.set_playing(p); });
@@ -8181,6 +8296,38 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         let (mov, pg) = (out.join("selftest.mov"), AtomicU32::new(0));
         ffmpeg_convert(&ff, &mkv, &mov, true, dur_us, &pg, &AtomicBool::new(false), (500, 1000))?;
         assert!(std::fs::metadata(&mov).map(|m| m.len() > 1000).unwrap_or(false) && pg.load(Relaxed) == 1000, "MOV remux failed");
+        // v1.8.0: GIF of a sub-range: edit slicing + two-pass palette encode + cancel/keep safety
+        {
+            let n = p2.edit.total();
+            assert!(n >= 8, "selftest project too short for the GIF check");
+            let (a, b) = (n / 4, n / 4 + n / 2);
+            let sub = gif_edit(&p2.edit, a, b, src.spf());
+            assert_eq!(sub.total(), b - a, "gif_edit must keep exactly the selected frames");
+            assert!(sub.tracks.is_empty(), "GIF has no audio");
+            assert_eq!(sub.src_frame(0), p2.edit.src_frame(a), "gif_edit first frame");
+            assert_eq!(sub.src_frame(b - a - 1), p2.edit.src_frame(b - 1), "gif_edit last frame");
+            assert_eq!(gif_edit(&p2.edit, 0, n + 99, src.spf()).total(), n, "range past the end is clamped");
+            let (gmkv, gif) = (out.join("selftest_gif.srtmp.mkv"), out.join("selftest.gif"));
+            export_mkv(&gmkv, &src, &sub, &AtomicU32::new(0), &AtomicBool::new(false), (0, 1000))?;
+            let gdur = sub.total() as u64 * 1_000_000 / fps as u64;
+            let cfg = GifCfg { width: 320, fps: 10 };
+            let gpg = AtomicU32::new(0);
+            ffmpeg_gif(&ff, &gmkv, &gif, cfg, gdur, &gpg, &AtomicBool::new(false), (400, 1000))?;
+            let head = std::fs::read(&gif).map_err(es)?;
+            assert!(head.len() > 200 && &head[..6] == b"GIF89a", "GIF output is not a GIF");
+            let gw = u16::from_le_bytes([head[6], head[7]]) as u32;
+            assert!(gw <= 320 && gw > 0, "GIF width must respect the cap: {gw}");
+            assert_eq!(gpg.load(Relaxed), 1000, "GIF progress must finish at the span end");
+            assert!(!gif.with_extension("srpal.png").exists(), "palette temp left behind");
+            // a cancelled or failed GIF never touches an existing file of that name
+            let keep = out.join("selftest_keep.gif");
+            std::fs::write(&keep, b"previous good gif").map_err(es)?;
+            assert!(ffmpeg_gif(&ff, &gmkv, &keep, cfg, gdur, &gpg, &AtomicBool::new(true), (0, 1000)).is_err());
+            assert!(ffmpeg_gif(&ff, &out.join("no_such.mkv"), &keep, cfg, gdur, &gpg, &AtomicBool::new(false), (0, 1000)).is_err());
+            assert_eq!(std::fs::read(&keep).map_err(es)?, b"previous good gif", "failed GIF destroyed the existing file");
+            assert!(!keep.with_extension("srpal.png").exists(), "palette temp left behind after failure");
+            let _ = std::fs::remove_file(&gmkv);
+        }
         let mp4 = out.join("selftest_cancel.mp4");
         assert!(ffmpeg_convert(&ff, &mkv, &mp4, false, dur_us, &pg, &AtomicBool::new(true), (0, 1000)).is_err());
         assert!(!mp4.exists(), "cancelled ffmpeg left output");
