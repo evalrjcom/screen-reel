@@ -8554,7 +8554,8 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         let base = Edit { segs: p2.edit.segs.clone(), fx: FxSettings { click_rings: false, cursor_hl: false, cam_show: false, ..Default::default() }, ..Default::default() };
         let mk = |k: OvKind, x: f32, y: f32, w: f32, h: f32| Overlay { start: 0, end: base.total(), x, y, w, h, color: 0, kind: k };
         let region_max = |rgb: &[u8], w: usize, h: usize, (x0, y0, x1, y1): (f32, f32, f32, f32)| -> u8 {
-            let (ax, ay, bx, by) = ((x0 * w as f32) as usize + 3, (y0 * h as f32) as usize + 3, (x1 * w as f32) as usize - 3, (y1 * h as f32) as usize - 3);
+            // 10 px margin: JPEG ringing from a busy picture next to the box reaches a few pixels in
+            let (ax, ay, bx, by) = ((x0 * w as f32) as usize + 10, (y0 * h as f32) as usize + 10, (x1 * w as f32) as usize - 10, (y1 * h as f32) as usize - 10);
             let mut m = 0u8;
             for y in ay..by { for x in ax..bx { for c in 0..3 { m = m.max(rgb[(y * w + x) * 3 + c]); } } }
             m
