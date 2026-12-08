@@ -59,7 +59,7 @@ jobs:
         shell: bash
         run: |
           ./target/release/screenreel.exe --version
-      - name: Self-test (Windows: GDI capture, input poller, edit, MKV export)
+      - name: "Self-test (Windows - GDI capture, input poller, edit, MKV export)"
         shell: bash
         continue-on-error: true   # first runs: report only; promote to a gate once it is green
         run: |
