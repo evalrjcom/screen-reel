@@ -1,5 +1,5 @@
-//! ScreenReel v1.9.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.9.0.rs
+//! ScreenReel v1.10.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.10.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,9 @@
 //!
 //! Changelog
 //! ---------
+//! 1.10.0 Black out: a solid, irreversible redaction box next to Blur and Pixelate (toolbar
+//!        order: Blur, Pixelate, Black out). With any of the three tools a plain click (no drag)
+//!        covers the whole screen. `ov=K` project lines; zoom tool is now tool 7 (TOOL_ZOOM).
 //! 1.9.0  Opt-in shortcut captions (RECORD > Shortcuts): Ctrl/Alt/Win chords from a key
 //!        whitelist are recorded and drawn as a badge for 1.5 s; plain typing, Shift+letter
 //!        and AltGr are never captured. Stored as editable `key=` lines; Effects... can hide
@@ -120,8 +123,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.9.0";
-const FILE_TAG: &str = "screenreel_v1.9.0";
+const VERSION: &str = "1.10.0";
+const FILE_TAG: &str = "screenreel_v1.10.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -3437,7 +3440,7 @@ fn apply_duck(x: &[i16], ch: usize, env: &[f32]) -> Vec<i16> {
 // =====================================================================================
 
 #[derive(Clone, Debug, PartialEq)]
-enum OvKind { Text { text: String }, Arrow, Blur, Pixelate, Step { n: u32 }, Zoom { scale: f32, follow: bool } }
+enum OvKind { Text { text: String }, Arrow, Blur, Pixelate, Blackout, Step { n: u32 }, Zoom { scale: f32, follow: bool } }
 
 /// x/y/w/h: box in normalized source coordinates. Arrow: tail (x,y) -> head (x+w, y+h).
 #[derive(Clone, Debug, PartialEq)]
@@ -3459,7 +3462,7 @@ fn unesc_line(s: &str) -> String {
 impl Overlay {
     fn active(&self, f: u32) -> bool { f >= self.start && f < self.end }
     fn name(&self) -> &'static str {
-        match self.kind { OvKind::Text { .. } => "Text", OvKind::Arrow => "Arrow", OvKind::Blur => "Blur", OvKind::Pixelate => "Pixelate",
+        match self.kind { OvKind::Text { .. } => "Text", OvKind::Arrow => "Arrow", OvKind::Blur => "Blur", OvKind::Pixelate => "Pixelate", OvKind::Blackout => "Black out",
             OvKind::Step { .. } => "Step", OvKind::Zoom { .. } => "Zoom" }
     }
     fn to_line(&self) -> String {
@@ -3468,6 +3471,7 @@ impl Overlay {
             OvKind::Arrow => ("A", String::new()),
             OvKind::Blur => ("B", String::new()),
             OvKind::Pixelate => ("P", String::new()),
+            OvKind::Blackout => ("K", String::new()),
             OvKind::Step { n } => ("S", format!(" {n}")),
             OvKind::Zoom { scale, follow } => ("Z", format!(" {scale} {}", *follow as u8)),
         };
@@ -3493,6 +3497,7 @@ impl Overlay {
             ("A", 8) => OvKind::Arrow,
             ("B", 8) => OvKind::Blur,
             ("P", 8) => OvKind::Pixelate,
+            ("K", 8) => OvKind::Blackout,
             ("S", 9) => OvKind::Step { n: u(8)?.min(999) },
             ("Z", 10) => OvKind::Zoom { scale: f(8, 1.1, 6.0)?, follow: p[9] == "1" },
             _ => return Err(bad()),
@@ -3768,7 +3773,7 @@ impl RenderCtx {
             for o in &act {
                 let (x0, y0, x1, y1) = o.bounds();
                 let r = ((x0 * W) as i32, (y0 * H) as i32, (x1 * W).ceil() as i32, (y1 * H).ceil() as i32);
-                match o.kind { OvKind::Blur => im.blur(r), OvKind::Pixelate => im.pixelate(r), _ => {} }
+                match o.kind { OvKind::Blur => im.blur(r), OvKind::Pixelate => im.pixelate(r), OvKind::Blackout => im.blackout(r), _ => {} }
             }
             // 2. cursor emphasis (under the annotations)
             if !self.ev.is_empty() {
@@ -4107,6 +4112,12 @@ impl Img<'_> {
         let m = (r.2 - r.0).min(r.3 - r.1);
         // strong by design: this is redaction, not a look
         self.box_blur(r, (m / 5).clamp(8, 64), 3);
+    }
+    /// v1.10.0: solid black box. Unlike blur/pixelate nothing of the original survives, so it
+    /// is the right tool for passwords, keys and personal data.
+    fn blackout(&mut self, r: (i32, i32, i32, i32)) {
+        let Some((x0, y0, x1, y1)) = self.rect_i(r) else { return };
+        for y in y0..y1 { self.px[(y * self.w + x0) * 3..(y * self.w + x1) * 3].fill(0); }
     }
     fn pixelate(&mut self, r: (i32, i32, i32, i32)) {
         let Some((x0, y0, x1, y1)) = self.rect_i(r) else { return };
@@ -5024,7 +5035,9 @@ struct App {
 #[derive(Clone)]
 struct OvDrag { mode: u8 /* 0 move, 1 resize, 2 create */, from: (f32, f32), orig: Option<Overlay>, undo: bool }
 
-const TOOL_NAMES: [&str; 7] = ["Select", "Text", "Arrow", "Blur", "Pixelate", "Step", "Zoom"];
+const TOOL_NAMES: [&str; 8] = ["Select", "Text", "Arrow", "Blur", "Pixelate", "Black out", "Step", "Zoom"];
+/// Index of the Zoom tool in `TOOL_NAMES` (it has its own drawing rules).
+const TOOL_ZOOM: u8 = 7;
 const OV_COLORS: [(&str, u32); 6] = [("Red", 0xe53935), ("Yellow", 0xfdd835), ("Blue", 0x1e88e5), ("Green", 0x43a047), ("White", 0xffffff), ("Black", 0x212121)];
 /// v1.4.0: undo history keeps at most this many bytes of *distinct* audio buffers (a cut on
 /// a 1 h mic track allocates a new 345 MB buffer; 64 of those would exhaust RAM).
@@ -5474,6 +5487,7 @@ fn draw_timeline(app: &mut App, tl: &Frame) {
         let col = match o.kind {
             OvKind::Zoom { .. } => Color::from_rgb(58, 120, 200),
             OvKind::Blur | OvKind::Pixelate => Color::from_rgb(120, 120, 130),
+            OvKind::Blackout => Color::from_rgb(214, 70, 70),
             _ => Color::from_rgb((o.color >> 16) as u8, (o.color >> 8) as u8, o.color as u8),
         };
         let (yy, hh) = if matches!(o.kind, OvKind::Zoom { .. }) { (fy + 8, 5) } else { (fy + 2, 5) };
@@ -5551,7 +5565,7 @@ fn draw_overlay_marks(a: &App) {
     if let Some(OvDrag { mode: 2, orig: Some(o), .. }) = &a.ov_drag { items.push((None, o.clone())); }
     for (i, o) in items {
         let sel = i.is_some() && i == a.ov_sel;
-        if matches!(o.kind, OvKind::Zoom { .. }) && !sel && a.tool != 6 && i.is_some() { continue; }
+        if matches!(o.kind, OvKind::Zoom { .. }) && !sel && a.tool != TOOL_ZOOM && i.is_some() { continue; }
         let col = if sel { Color::from_rgb(80, 190, 255) } else { Color::from_rgb(210, 210, 210) };
         draw::set_draw_color(col);
         draw::set_line_style(if sel { draw::LineStyle::Solid } else { draw::LineStyle::Dash }, 1);
@@ -5581,7 +5595,7 @@ fn hit_overlay(a: &App, mx: i32, my: i32) -> Option<(usize, bool)> {
     let p = a.proj.as_ref()?;
     for (i, o) in p.edit.ov.iter().enumerate().rev() {
         if !o.active(a.playhead) && a.ov_sel != Some(i) { continue; }
-        if matches!(o.kind, OvKind::Zoom { .. }) && a.tool != 6 && a.ov_sel != Some(i) { continue; }
+        if matches!(o.kind, OvKind::Zoom { .. }) && a.tool != TOOL_ZOOM && a.ov_sel != Some(i) { continue; }
         let near = |x: i32, y: i32| (mx - x).abs() <= 7 && (my - y).abs() <= 7;
         if matches!(o.kind, OvKind::Arrow) {
             let (ax, ay) = src_to_pv(a, o.x, o.y);
@@ -5653,7 +5667,7 @@ fn preview_event(app: &Shared, ui: &Ui, ev: Event) -> bool {
             } else {
                 let kind = match a.tool {
                     1 => OvKind::Text { text: String::new() }, 2 => OvKind::Arrow, 3 => OvKind::Blur, 4 => OvKind::Pixelate,
-                    5 => OvKind::Step { n: 0 }, _ => OvKind::Zoom { scale: 2.0, follow: false },
+                    5 => OvKind::Blackout, 6 => OvKind::Step { n: 0 }, _ => OvKind::Zoom { scale: 2.0, follow: false },
                 };
                 let (start, end) = new_ov_span(&a);
                 let o = Overlay { start, end, x: pt.0, y: pt.1, w: 0.0, h: 0.0, color: OV_COLORS[a.ov_color.min(5)].1, kind };
@@ -5730,6 +5744,8 @@ fn preview_event(app: &Shared, ui: &Ui, ev: Event) -> bool {
                     // keep the frame's aspect: the zoomed view is what fills the output
                     *scale = (1.0 / o.w.max(o.h)).clamp(1.25, 4.0);
                 }
+                // v1.10.0: a plain click with a redaction tool is a screen filter: the whole picture
+                OvKind::Blur | OvKind::Pixelate | OvKind::Blackout if tiny => { o.x = 0.0; o.y = 0.0; o.w = 1.0; o.h = 1.0; }
                 _ => if tiny { drop(a); refresh(app, ui); return true; },
             }
             a.push_undo();
@@ -7395,7 +7411,9 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     let mut r = row();
     caption(&mut r, "ANNOTATE", CAP);
     let tips = ["Select / move / resize overlays in the preview (double-click text to edit)", "Text callout: drag a box (or click) on the preview",
-        "Arrow: drag from tail to tip", "Blur box: hide secrets (drag a box)", "Pixelate box: the safest way to hide text (drag a box)",
+        "Arrow: drag from tail to tip", "Blur: soften an area (drag a box, or click for the whole screen)",
+        "Pixelate: hard to reverse (drag a box, or click for the whole screen)",
+        "Black out: solid black, nothing survives. Use for passwords and personal data (drag a box, or click for the whole screen)",
         "Step counter: click to drop numbered steps 1, 2, 3…", "Zoom: drag the area to zoom into"];
     let mut tools = Vec::new();
     for (i, n) in TOOL_NAMES.iter().enumerate() {
@@ -7406,7 +7424,7 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
         b.set_selection_color(rgb(C_ACCENT));
         b.set_label_size(13);
         if i == 0 { b.set_value(true); }
-        r.fixed(&b, if i == 4 { 66 } else { 52 });
+        r.fixed(&b, match i { 4 => 66, 5 => 74, _ => 52 });
         tools.push(b);
     }
     let mut ov_color = Choice::default();
@@ -7760,7 +7778,9 @@ fn wire(app: &Shared, ui: &Ui) {
             s.tool = i as u8;
             s.status = match i {
                 0 => "Select: click an overlay in the preview to move/resize it".into(),
-                6 => "Zoom: drag the area to zoom into (the zoom eases in and out over its time span)".into(),
+                5 => "Black out: drag a box, or just click for the whole screen. Solid black, so nothing underneath can be recovered.".into(),
+                3 | 4 => format!("{}: drag a box, or just click for the whole screen. It shows during the timeline selection (or 4 s from the playhead).", TOOL_NAMES[i]),
+                7 => "Zoom: drag the area to zoom into (the zoom eases in and out over its time span)".into(),
                 _ => format!("{}: draw on the preview. It shows during the timeline selection (or 4 s from the playhead).", TOOL_NAMES[i]),
             };
             drop(s);
@@ -7971,6 +7991,7 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         Overlay { start: 0, end: 30, x: 0.7, y: 0.7, w: -0.2, h: -0.25, color: 0xe53935, kind: OvKind::Arrow },
         Overlay { start: 0, end: 30, x: 0.05, y: 0.6, w: 0.3, h: 0.2, color: 0, kind: OvKind::Blur },
         Overlay { start: 0, end: 30, x: 0.55, y: 0.05, w: 0.3, h: 0.25, color: 0, kind: OvKind::Pixelate },
+        Overlay { start: 2, end: 20, x: 0.2, y: 0.3, w: 0.4, h: 0.2, color: 0, kind: OvKind::Blackout },
         Overlay { start: 5, end: 25, x: 0.45, y: 0.45, w: 0.06, h: 0.1, color: 0x1e88e5, kind: OvKind::Step { n: 3 } },
         Overlay { start: 10, end: 50, x: 0.25, y: 0.25, w: 0.5, h: 0.5, color: 0x3a8dde, kind: OvKind::Zoom { scale: 2.0, follow: false } },
     ];
@@ -7979,7 +8000,7 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         let back = Overlay::from_line(l.trim_end().strip_prefix("ov=").unwrap())?;
         assert_eq!(&back, o, "overlay round trip: {l}");
     }
-    for bad in ["Z 0 10 0 0 1 1 ffffff NaN 1", "T 5 2 0 0 1 1 ffffff|x", "Q 0 1 0 0 1 1 0", "A 0 10 0 0 9 1 ffffff", "S 0 10 0 0 1 1 zz 1"] {
+    for bad in ["Z 0 10 0 0 1 1 ffffff NaN 1", "T 5 2 0 0 1 1 ffffff|x", "Q 0 1 0 0 1 1 0", "A 0 10 0 0 9 1 ffffff", "S 0 10 0 0 1 1 zz 1", "K 0 10 0 0 1 1 000000 5"] {
         assert!(Overlay::from_line(bad).is_err(), "accepted bad overlay {bad}");
     }
     let fxs = FxSettings { cursor_hl: true, click_rings: false, cam_show: true, cam_pos: 2, cam_size: 0.3, cam_shape: 1, cam_blur: true, cam_mirror: false, key_caps: true };
@@ -8526,6 +8547,47 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         let mut off = e.clone(); off.fx.key_caps = false;
         assert!(RenderCtx::new(&src, &off).is_none(), "hidden captions must not force a re-encode");
         println!("captions: chord rules, cut remap, 1.5 s badge window, hide switch ok");
+    }
+    // v1.10.0: Black out is truly black (JPEG noise aside), blur/pixelate are not, the rest of the
+    // frame is untouched, and a full-screen box covers everything
+    {
+        let base = Edit { segs: p2.edit.segs.clone(), fx: FxSettings { click_rings: false, cursor_hl: false, cam_show: false, ..Default::default() }, ..Default::default() };
+        let mk = |k: OvKind, x: f32, y: f32, w: f32, h: f32| Overlay { start: 0, end: base.total(), x, y, w, h, color: 0, kind: k };
+        let region_max = |rgb: &[u8], w: usize, h: usize, (x0, y0, x1, y1): (f32, f32, f32, f32)| -> u8 {
+            let (ax, ay, bx, by) = ((x0 * w as f32) as usize + 3, (y0 * h as f32) as usize + 3, (x1 * w as f32) as usize - 3, (y1 * h as f32) as usize - 3);
+            let mut m = 0u8;
+            for y in ay..by { for x in ax..bx { for c in 0..3 { m = m.max(rgb[(y * w + x) * 3 + c]); } } }
+            m
+        };
+        let (w, h) = (src.w as usize, src.h as usize);
+        let mut e = base.clone();
+        e.ov = vec![mk(OvKind::Blackout, 0.25, 0.25, 0.5, 0.5)];
+        let ctx = RenderCtx::new(&src, &e).ok_or("black out must create a render context")?;
+        let (orig, _, _) = decode_jpeg_rgb(&src.read(ctx.map[5])?)?;
+        let (out, _, _) = decode_jpeg_rgb(&ctx.frame_jpeg(5)?)?;
+        assert!(region_max(&out, w, h, (0.25, 0.25, 0.75, 0.75)) <= 8, "black out must be black");
+        // outside the box the picture is only re-encoded (small JPEG error)
+        let far = |a: &[u8], b: &[u8]| -> u32 { let mut d = 0u32; for y in 0..(h / 10) { for x in 0..w { for c in 0..3 { d = d.max((a[(y * w + x) * 3 + c] as i32 - b[(y * w + x) * 3 + c] as i32).unsigned_abs()); } } } d };
+        assert!(far(&orig, &out) <= 24, "pixels outside the box changed");
+        // whole-screen filter
+        let mut e2 = base.clone();
+        e2.ov = vec![mk(OvKind::Blackout, 0.0, 0.0, 1.0, 1.0)];
+        let ctx2 = RenderCtx::new(&src, &e2).ok_or("full-screen black out")?;
+        let (full, _, _) = decode_jpeg_rgb(&ctx2.frame_jpeg(5)?)?;
+        assert!(region_max(&full, w, h, (0.0, 0.0, 1.0, 1.0)) <= 8, "full-screen black out must cover everything");
+        // pixel-level behaviour on a synthetic gradient (the selftest screen itself is black)
+        let (gw, gh) = (96usize, 64usize);
+        let grad: Vec<u8> = (0..gw * gh * 3).map(|i| ((i * 7 + i / 3 * 13) % 251) as u8 | 0x20).collect();
+        let r = (20, 10, 70, 50);
+        let inside = |img: &[u8], f: &dyn Fn(u8) -> bool| (10..50).all(|y| (20..70).all(|x| (0..3).all(|c| f(img[(y * gw + x) * 3 + c]))));
+        let same_outside = |img: &[u8]| (0..gh).all(|y| (0..gw).all(|x| (20..70).contains(&x) && (10..50).contains(&y) || (0..3).all(|c| img[(y * gw + x) * 3 + c] == grad[(y * gw + x) * 3 + c])));
+        let mut g1 = grad.clone(); Img { px: &mut g1, w: gw, h: gh }.blackout(r);
+        assert!(inside(&g1, &|v| v == 0) && same_outside(&g1), "blackout: exact zeros inside, untouched outside");
+        let mut g2 = grad.clone(); Img { px: &mut g2, w: gw, h: gh }.blur(r);
+        assert!(!inside(&g2, &|v| v == 0) && g2 != grad && same_outside(&g2), "blur changes only the box and is not black");
+        let mut g3 = grad.clone(); Img { px: &mut g3, w: gw, h: gh }.blackout((-50, -50, 500, 500));
+        assert!(g3.iter().all(|&v| v == 0), "an oversized box is clipped to the frame and covers it");
+        println!("black out: solid black inside the box, untouched outside, full-screen mode, blur is not black");
     }
     // v1.3.1: ffmpeg runs as a polled, cancellable child with -progress (when installed)
     if let Some(ff) = find_ffmpeg() {

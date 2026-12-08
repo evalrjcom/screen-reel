@@ -1,12 +1,12 @@
-# ScreenReel v1.9.0 — User & Developer Guide
+# ScreenReel v1.10.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.9.0.rs` (single file, about 8,700 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.9.0.sh` |
-| CI | `.github/workflows/screenreel_v1.9.0.yml` |
+| Source | `screenreel_v1.10.0.rs` (single file, about 8,750 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.10.0.sh` |
+| CI | `.github/workflows/screenreel_v1.10.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -58,7 +58,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.9.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.9.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.10.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.10.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -114,7 +114,7 @@ All controls sit in one dock under the video preview. The preview takes the rest
 | **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit, + Marker |
 | **TRACK** | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove, **Opto compressor…**, **Voice FX…** |
 | **TOOLS** | **Normalize levels…**, **Auto-duck…**, Speed (picker, Mute audio, » Speed up sel.), Find dead air…, Remove dead air, Compact… |
-| **ANNOTATE** | tools (Select, Text, Arrow, Blur, Pixelate, Step, Zoom), colour, Delete, Edit text…, Time = selection, **Auto zoom**, **Effects…** |
+| **ANNOTATE** | tools (Select, Text, Arrow, Blur, Pixelate, Black out, Step, Zoom), colour, Delete, Edit text…, Time = selection, **Auto zoom**, **Effects…** |
 
 Colour carries meaning: red records, green plays, blue exports or applies, amber is audio FX. Every control has a fixed width with a spacer at the end of its row, so nothing stretches into giant buttons on wide monitors. Every button has a tooltip showing its shortcut. Unavailable actions are dimmed rather than hidden, so the layout never jumps. The whole app uses one dark theme that matches the timeline and video.
 
@@ -176,7 +176,7 @@ Pick a tool in the **ANNOTATE** row and drag on the preview:
 |---|---|
 | Text | A callout box (rounded, contrasting text colour). Click without dragging for a default-size box; double-click an existing one to edit its text. |
 | Arrow | An arrow from where you press to where you release. |
-| Blur / Pixelate | Hides what's underneath, e.g. passwords, API keys or e-mail addresses. |
+| Blur / Pixelate / Black out | Hide what's underneath, e.g. passwords, API keys or e-mail addresses. **Black out** (v1.10.0) paints a solid black box: nothing of the original survives, so it is the one to use for secrets. Blur and Pixelate are strong but only *obscure* the area, and pixelated or blurred text can sometimes be partly recovered, so prefer Black out for anything sensitive. **Click without dragging** with any of the three tools to cover the **whole screen** (a screen filter); resize it afterwards like any box. Each one is an ordinary annotation: set its time span from the timeline selection, move, resize or delete it. They are applied before zoom, arrows and text, so a zoom never reveals what is underneath. |
 | Step | A numbered circle (1, 2, 3…) for step-by-step tutorials. |
 | Zoom | Zooms the video into the box you drew, with a smooth 0.5 s ease in and out. |
 
@@ -688,6 +688,12 @@ RECORD › **Shortcuts** is **off by default**. When it is on, ScreenReel notes 
 Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym of the key must be one of the list above); a project recovered after a crash has no captions (they are kept in memory until Stop); a caption is shown for 1.5 s and a newer one replaces an older one.
 
 ## 9. Changelog
+
+**1.10.0** (2026-12-08), Black out redaction and screen filters:
+- New: **Black out** annotation tool (toolbar order: Blur, Pixelate, Black out). Solid black, irreversible. Project line `ov=K …`; older versions cannot read projects that use it
+- New: with Blur, Pixelate or Black out, a plain click (no drag) creates a full-screen filter; a drag still draws a box. Tooltips and the status line say so
+- Timeline lane: black-out spans are drawn in red, blur and pixelate in grey. The Zoom tool is now tool 7 (`TOOL_ZOOM`); the old magic number 6 is gone
+- `--selftest` adds: `K` overlay round trip and bad-line rejection; the render path produces black inside a box (and for a full-screen box) from a real recording; exact zeros inside / untouched outside on a synthetic gradient; blur changes only the box and is not black; oversized boxes clip to the frame
 
 **1.9.0** (2026-12-08), opt-in shortcut captions:
 - New: **RECORD › Shortcuts** (off by default) records Ctrl/Alt/Win chords from a key whitelist and draws them as a caption badge for 1.5 s. Plain typing, Shift+letter and Windows AltGr are never captured; paused input is dropped. Stored as editable `key=` project lines, remapped by cuts, freezes and speed-ups. Effects… can hide or delete them
