@@ -1,5 +1,5 @@
-//! ScreenReel v1.8.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.8.0.rs
+//! ScreenReel v1.9.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.9.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,10 @@
 //!
 //! Changelog
 //! ---------
+//! 1.9.0  Opt-in shortcut captions (RECORD > Shortcuts): Ctrl/Alt/Win chords from a key
+//!        whitelist are recorded and drawn as a badge for 1.5 s; plain typing, Shift+letter
+//!        and AltGr are never captured. Stored as editable `key=` lines; Effects... can hide
+//!        or delete them.
 //! 1.8.0  GIF export of the timeline selection (or the whole timeline, max 60 s): two-pass
 //!        ffmpeg palette (palettegen + paletteuse) for clean colours without holding the clip
 //!        in memory; width cap (never upscales) and 10/15/20 fps; atomic `.part` write.
@@ -116,8 +120,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.8.0";
-const FILE_TAG: &str = "screenreel_v1.8.0";
+const VERSION: &str = "1.9.0";
+const FILE_TAG: &str = "screenreel_v1.9.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -405,7 +409,8 @@ mod cap {
 // v1.4.0 NEW: input events (cursor position, clicks, "a key was typed") for auto-zoom,
 // cursor highlight and click rings.
 // PRIVACY: only *that* a non-modifier key went down during a frame is recorded, never which
-// key: the .ev stream cannot be used to reconstruct typed text or passwords.
+// key: the .ev stream cannot be used to reconstruct typed text or passwords. (v1.9.0: the opt-in
+// shortcut captions are a separate path that records only whitelisted Ctrl/Alt/Win chords.)
 // =====================================================================================
 
 /// Per-frame input sample, 5 bytes on disk (`<base>.ev`, one entry per idx entry).
@@ -430,9 +435,16 @@ impl Ev {
 /// Poller -> capture thread. Edges are latched (OR-ed) between frames so a 50 ms click is
 /// never lost at 10 fps; the capture thread swaps them out once per frame.
 #[derive(Default)]
-struct InputShared { x: std::sync::atomic::AtomicI32, y: std::sync::atomic::AtomicI32, held: AtomicU32, latch: AtomicU32, ok: AtomicBool }
+struct InputShared { x: std::sync::atomic::AtomicI32, y: std::sync::atomic::AtomicI32, held: AtomicU32, latch: AtomicU32, ok: AtomicBool,
+    /// v1.9.0: shortcut capture is off unless the user ticked RECORD > Shortcuts
+    want_keys: AtomicBool, chords: Mutex<Vec<String>> }
 
 impl InputShared {
+    fn push_chord(&self, s: String) {
+        let mut v = self.chords.lock().unwrap_or_else(|e| e.into_inner());
+        if v.len() < 64 { v.push(s); }
+    }
+    fn take_chords(&self) -> Vec<String> { std::mem::take(&mut *self.chords.lock().unwrap_or_else(|e| e.into_inner())) }
     /// Sample for one frame, mapped into region-relative stored-frame coordinates.
     fn take(&self, r: Rect, half: bool) -> Ev {
         if !self.ok.load(Relaxed) { return Ev::default(); }
@@ -442,6 +454,71 @@ impl InputShared {
         let d = if half { 2 } else { 1 };
         Ev { x: (sx / d).clamp(i16::MIN as i32, i16::MAX as i32) as i16, y: (sy / d).clamp(i16::MIN as i32, i16::MAX as i32) as i16, f }
     }
+}
+
+// ---- v1.9.0: shortcut captions -----------------------------------------------------------
+// PRIVACY: opt-in (RECORD > Shortcuts, off by default). Only *chords* are recorded: a
+// Ctrl / Alt / Win(Super) modifier held together with a key from a small whitelist (A-Z, 0-9,
+// F1-F12, Enter, Esc, Tab, Space, Backspace, Del, arrows, Home/End/PageUp/PageDown). Plain
+// typing and Shift+letter (capitals) are never recorded, and on Windows anything involving
+// the right Alt key is skipped because AltGr (= Ctrl+Alt) is how many layouts type @ { } \ etc.
+// So typed text and passwords cannot be reconstructed. Captions live in the project file as
+// editable items (Effects... can hide or delete them).
+
+const MOD_CTRL: u8 = 1;
+const MOD_ALT: u8 = 2;
+const MOD_SHIFT: u8 = 4;
+const MOD_SUPER: u8 = 8;
+const MAX_KEYCAPS: usize = 2000;
+
+/// One shortcut caption, in output-frame time (rides along with ripple edits like markers).
+#[derive(Clone, Debug, PartialEq)]
+struct KeyCap { frame: u32, text: String }
+
+/// "Ctrl+Shift+S". `None` unless Ctrl, Alt or Super is held (so typing is never captured).
+fn chord_label(mods: u8, key: &str) -> Option<String> {
+    if mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) == 0 || key.is_empty() { return None; }
+    let mut s = String::with_capacity(24);
+    if mods & MOD_SUPER != 0 { s += if cfg!(windows) { "Win+" } else { "Super+" }; }
+    if mods & MOD_CTRL != 0 { s += "Ctrl+"; }
+    if mods & MOD_ALT != 0 { s += "Alt+"; }
+    if mods & MOD_SHIFT != 0 { s += "Shift+"; }
+    s += key;
+    Some(s)
+}
+
+/// Whitelisted key names from an X11 keysym (unshifted level).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keysym_name(ks: u32) -> Option<String> {
+    Some(match ks {
+        0x61..=0x7a => ((ks as u8 - 32) as char).to_string(), // a-z -> A-Z
+        0x30..=0x39 => ((ks as u8) as char).to_string(),
+        0xffbe..=0xffc9 => format!("F{}", ks - 0xffbe + 1),
+        0xff0d | 0xff8d => "Enter".into(), 0xff1b => "Esc".into(), 0xff09 => "Tab".into(), 0x20 => "Space".into(),
+        0xff08 => "Backspace".into(), 0xffff => "Del".into(),
+        0xff51 => "Left".into(), 0xff52 => "Up".into(), 0xff53 => "Right".into(), 0xff54 => "Down".into(),
+        0xff50 => "Home".into(), 0xff57 => "End".into(), 0xff55 => "PageUp".into(), 0xff56 => "PageDown".into(),
+        _ => return None,
+    })
+}
+
+/// Whitelisted key names from a Windows virtual-key code.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn vk_name(vk: u16) -> Option<String> {
+    Some(match vk {
+        0x41..=0x5a | 0x30..=0x39 => ((vk as u8) as char).to_string(),
+        0x70..=0x7b => format!("F{}", vk - 0x70 + 1),
+        0x0d => "Enter".into(), 0x1b => "Esc".into(), 0x09 => "Tab".into(), 0x20 => "Space".into(),
+        0x08 => "Backspace".into(), 0x2e => "Del".into(),
+        0x25 => "Left".into(), 0x26 => "Up".into(), 0x27 => "Right".into(), 0x28 => "Down".into(),
+        0x24 => "Home".into(), 0x23 => "End".into(), 0x21 => "PageUp".into(), 0x22 => "PageDown".into(),
+        _ => return None,
+    })
+}
+
+/// Caption text from a project file: only the characters a chord label can contain.
+fn keycap_text(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '+').take(40).collect()
 }
 
 /// 125 Hz input poller. Polling (not a global hook) needs no privileges, works under any WM,
@@ -477,6 +554,9 @@ mod inp {
         if let Ok(m) = c.get_modifier_mapping().map_err(es)?.reply() {
             for &k in &m.keycodes { if k != 0 { is_mod[k as usize] = true; } }
         }
+        // v1.9.0: keycode -> unshifted keysym, for the whitelisted shortcut names
+        let (kmin, kmax) = (c.setup().min_keycode, c.setup().max_keycode);
+        let kmap = c.get_keyboard_mapping(kmin, kmax.saturating_sub(kmin).saturating_add(1)).ok().and_then(|r| r.reply().ok());
         let mut prev = [0u8; 32];
         let mut prev_btn = 0u32;
         while !stop.load(Relaxed) {
@@ -491,9 +571,24 @@ mod inp {
             // stored as CLICK with no LDOWN/RDOWN bit, so its ring was drawn in the wrong colour.
             if btn & !prev_btn != 0 { latch |= EV_CLICK as u32 | (btn & !prev_btn & (EV_LDOWN | EV_RDOWN) as u32); }
             prev_btn = btn;
+            let want = sh.want_keys.load(Relaxed);
+            let mods = (if mask & 0x4 != 0 { MOD_CTRL } else { 0 }) | (if mask & 0x8 != 0 { MOD_ALT } else { 0 })
+                | (if mask & 0x1 != 0 { MOD_SHIFT } else { 0 }) | (if mask & 0x40 != 0 { MOD_SUPER } else { 0 });
             for (i, (&now, &was)) in k.keys.iter().zip(prev.iter()).enumerate() {
                 let down = now & !was;
                 if down != 0 && (0..8).any(|b| down & (1 << b) != 0 && !is_mod[i * 8 + b]) { latch |= EV_KEY as u32; }
+                // v1.9.0: whitelisted chord (modifier held) only; never plain typing
+                if want && down != 0 && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) != 0 {
+                    for b in 0..8usize {
+                        let code = i * 8 + b;
+                        if down & (1 << b) == 0 || is_mod[code] || code < kmin as usize { continue; }
+                        let Some(km) = &kmap else { continue };
+                        let per = km.keysyms_per_keycode.max(1) as usize;
+                        if let Some(name) = km.keysyms.get((code - kmin as usize) * per).and_then(|&ks| keysym_name(ks)) {
+                            if let Some(l) = chord_label(mods, &name) { sh.push_chord(l); }
+                        }
+                    }
+                }
             }
             prev = k.keys;
             sh.x.store(p.root_x as i32, Relaxed);
@@ -532,10 +627,21 @@ mod inp {
             // stored as CLICK with no LDOWN/RDOWN bit, so its ring was drawn in the wrong colour.
             if btn & !prev_btn != 0 { latch |= EV_CLICK as u32 | (btn & !prev_btn & (EV_LDOWN | EV_RDOWN) as u32); }
             prev_btn = btn;
+            // v1.9.0: modifier state for shortcut captions. Right Alt may be AltGr (= Ctrl+Alt), which
+            // types @ { } \ on many layouts, so any chord while it is held is ignored.
+            let want = sh.want_keys.load(Relaxed);
+            let altgr = down(VK_RMENU);
+            let mods = (if down(VK_LCONTROL) || down(VK_RCONTROL) { MOD_CTRL } else { 0 }) | (if down(VK_LMENU) { MOD_ALT } else { 0 })
+                | (if down(VK_LSHIFT) || down(VK_RSHIFT) { MOD_SHIFT } else { 0 }) | (if down(VK_LWIN) || down(VK_RWIN) { MOD_SUPER } else { 0 });
             for vk in 8u16..0xFF {
                 if skip(vk) { continue; }
                 let d = down(vk);
-                if d && !prev[vk as usize] { latch |= EV_KEY as u32; }
+                if d && !prev[vk as usize] {
+                    latch |= EV_KEY as u32;
+                    if want && !altgr && mods & (MOD_CTRL | MOD_ALT | MOD_SUPER) != 0 {
+                        if let Some(l) = vk_name(vk).and_then(|n| chord_label(mods, &n)) { sh.push_chord(l); }
+                    }
+                }
                 prev[vk as usize] = d;
             }
             sh.x.store(pt.x, Relaxed);
@@ -1618,11 +1724,14 @@ struct RecConfig {
     sys: bool,                   // also record system audio (loopback) to its own track
     cam: Option<Option<String>>, // v1.4.0: webcam (None = off; Some(None) = first camera)
     live_fx: Option<VoiceFx>,    // v1.4.0: voice chain applied to the mic while recording
+    keys: bool,                  // v1.9.0: capture shortcut chords as captions (opt-in)
     dir: PathBuf,
 }
 
 #[derive(Default)]
-struct RecShared { stop: AtomicBool, paused: Arc<PauseClock>, written: AtomicU64, dups: AtomicU64, error: Mutex<Option<String>> }
+struct RecShared { stop: AtomicBool, paused: Arc<PauseClock>, written: AtomicU64, dups: AtomicU64, error: Mutex<Option<String>>,
+    /// v1.9.0: shortcut captions (frame, text) collected by the capture thread
+    keys: Mutex<Vec<(u32, String)>> }
 
 /// v1.4.0: `Meta` carries the per-frame input sample and webcam frame for *every* seq
 /// (real or duplicate) so the .ev / .cam.idx streams stay in exact lockstep with frames.idx.
@@ -1704,7 +1813,7 @@ struct Recorder {
 }
 
 /// Recorded media handed back by `Recorder::finish`.
-struct RecOut { frames: u32, mic: Option<PcmTrack>, sys: Option<PcmTrack>, warn: Option<String> }
+struct RecOut { frames: u32, mic: Option<PcmTrack>, sys: Option<PcmTrack>, warn: Option<String>, keys: Vec<(u32, String)> }
 
 impl Recorder {
     fn start(cfg: RecConfig) -> Res<Recorder> {
@@ -1725,6 +1834,8 @@ impl Recorder {
         let cam_sh = camera.as_ref().map(|c| c.sh.clone());
         let has_cam = cam_sh.is_some();
         let input_sh = Arc::new(InputShared::default());
+        input_sh.want_keys.store(cfg.keys, Relaxed);
+        let want_keys = cfg.keys;
         let input = Some(InputPoller::start(input_sh.clone()));
 
         // ---- capture thread (owns the Grabber; platform handles never cross threads)
@@ -1739,8 +1850,16 @@ impl Recorder {
             if !go_rx.recv().unwrap_or(false) { return; }
             let gr = g.r;
             // per-frame metadata goes out *before* the frame/dup message for the same seq
-            let meta = |seq: u64| WMsg::Meta(seq, input_sh.take(gr, half),
-                cam_sh.as_ref().and_then(|c| c.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()));
+            let meta = |seq: u64| {
+                if want_keys { // v1.9.0: chords latched since the previous frame belong to this one
+                    for c in input_sh.take_chords() {
+                        let mut k = sh_c.keys.lock().unwrap_or_else(|e| e.into_inner());
+                        if k.len() < MAX_KEYCAPS { k.push((seq.min(u32::MAX as u64) as u32, c)); }
+                    }
+                }
+                WMsg::Meta(seq, input_sh.take(gr, half),
+                    cam_sh.as_ref().and_then(|c| c.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()))
+            };
             let fdur = 1.0 / fps as f64;
             let mut seq: u64 = 0;
             let mut active = Duration::ZERO;
@@ -1753,6 +1872,7 @@ impl Recorder {
                     // so the first frame after Resume showed a click ring / auto-zoom target
                     // for input that happened off the recording (e.g. clicking Resume itself).
                     input_sh.latch.store(0, Relaxed);
+                    input_sh.take_chords(); // v1.9.0: shortcuts made while paused are not recorded either
                     last = now; thread::sleep(Duration::from_millis(10)); continue;
                 }
                 active += now - last;
@@ -1944,7 +2064,8 @@ impl Recorder {
         };
         let mic = self.mic.take().map(&mut fit);
         let sys = self.sys.take().map(&mut fit);
-        Ok(RecOut { frames, mic, sys, warn })
+        let keys = std::mem::take(&mut *self.sh.keys.lock().unwrap_or_else(|e| e.into_inner()));
+        Ok(RecOut { frames, mic, sys, warn, keys })
     }
 }
 
@@ -2307,7 +2428,9 @@ impl Track {
 struct Edit { segs: Vec<Seg>, tracks: Vec<Track>, ov: Vec<Overlay>, fx: FxSettings,
     /// v1.5.0: chapter markers in output-frame time; they ride along with ripple edits
     /// (like overlays), are saved in the project and exported as chapters.
-    markers: Vec<Marker> }
+    markers: Vec<Marker>,
+    /// v1.9.0: recorded shortcut captions (output-frame time, sorted by frame)
+    keys: Vec<KeyCap> }
 
 /// v1.5.0: a named chapter start.
 #[derive(Clone, Debug, PartialEq)]
@@ -2374,6 +2497,7 @@ impl Edit {
         for o in &mut self.ov { o.start = m(o.start); o.end = m(o.end); }
         self.ov.retain(|o| o.end > o.start);
         for k in &mut self.markers { k.frame = m(k.frame); } // v1.5.0
+        for k in &mut self.keys { k.frame = m(k.frame); }    // v1.9.0
     }
 
     /// v1.5.0: chapters as exported: sorted, inside the timeline, one per frame (a cut that
@@ -2389,6 +2513,7 @@ impl Edit {
     /// Ripple-delete output frames [a,b) from video and every audio track.
     fn cut(&mut self, a: u32, b: u32, spf: usize) {
         if b <= a { return; }
+        self.keys.retain(|k| k.frame < a || k.frame >= b); // v1.9.0: captions inside the cut go with it
         self.ov_remap(|f| if f <= a { f } else if f >= b { f - (b - a) } else { a });
         let i = self.split(a);
         let j = self.split(b);
@@ -2570,6 +2695,7 @@ impl Project {
         txt += &self.edit.fx.to_line();
         for o in &self.edit.ov { txt += &o.to_line(); }
         for k in &self.edit.markers { txt += &format!("marker={} {}\n", k.frame, marker_name(&k.name)); } // v1.5.0
+        for k in &self.edit.keys { txt += &format!("key={} {}\n", k.frame, keycap_text(&k.text)); } // v1.9.0
         txt
     }
 
@@ -2660,6 +2786,7 @@ impl Project {
         let mut tdefs = Vec::new();
         let (mut ov, mut fx) = (Vec::new(), FxSettings::default());
         let mut markers: Vec<Marker> = Vec::new(); // v1.5.0
+        let mut keys: Vec<KeyCap> = Vec::new();    // v1.9.0
         for line in txt.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k {
@@ -2690,6 +2817,13 @@ impl Project {
                     if markers.len() >= MAX_MARKERS { return Err("too many markers".into()); }
                     let (f, n) = v.split_once(' ').unwrap_or((v, ""));
                     markers.push(Marker { frame: f.parse().map_err(|_| format!("bad marker line: {line}"))?, name: marker_name(n) });
+                }
+                "key" => {
+                    // v1.9.0: key=<frame> <Ctrl+S>
+                    if keys.len() >= MAX_KEYCAPS { return Err("too many shortcut captions".into()); }
+                    let (f, t) = v.split_once(' ').unwrap_or((v, ""));
+                    let text = keycap_text(t);
+                    if !text.is_empty() { keys.push(KeyCap { frame: f.parse().map_err(|_| format!("bad key line: {line}"))?, text }); }
                 }
                 "ov" => {
                     if ov.len() >= MAX_OVERLAYS { return Err("too many overlays".into()); }
@@ -2731,10 +2865,12 @@ impl Project {
             saved.push(if canonical { Arc::downgrade(&data) } else { std::sync::Weak::new() });
             tracks.push(Track { name: sanitize_name(&name), ch, data, gain, muted });
         }
-        let mut edit = Edit { segs, tracks, ov, fx, markers };
+        let mut edit = Edit { segs, tracks, ov, fx, markers, keys };
         edit.normalize();
         let tot = edit.total();
         edit.markers.retain(|k| k.frame < tot); // v1.5.0
+        edit.keys.retain(|k| k.frame < tot);    // v1.9.0
+        edit.keys.sort_by_key(|k| k.frame);
         for o in &mut edit.ov { o.end = o.end.min(tot); }
         edit.ov.retain(|o| o.end > o.start);
         let dirty = txtname != "project.txt"; // recovered autosave: unsaved until Save
@@ -3376,10 +3512,12 @@ impl Overlay {
 
 /// Whole-video effect settings (also part of `Edit`, so undoable and saved).
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct FxSettings { cursor_hl: bool, click_rings: bool, cam_show: bool, cam_pos: u8, cam_size: f32, cam_shape: u8, cam_blur: bool, cam_mirror: bool }
+struct FxSettings { cursor_hl: bool, click_rings: bool, cam_show: bool, cam_pos: u8, cam_size: f32, cam_shape: u8, cam_blur: bool, cam_mirror: bool,
+    /// v1.9.0: show recorded shortcut captions
+    key_caps: bool }
 
 impl Default for FxSettings {
-    fn default() -> Self { FxSettings { cursor_hl: false, click_rings: true, cam_show: true, cam_pos: 0, cam_size: 0.22, cam_shape: 0, cam_blur: false, cam_mirror: true } }
+    fn default() -> Self { FxSettings { cursor_hl: false, click_rings: true, cam_show: true, cam_pos: 0, cam_size: 0.22, cam_shape: 0, cam_blur: false, cam_mirror: true, key_caps: true } }
 }
 
 const CAM_POSITIONS: [&str; 4] = ["Bottom right", "Bottom left", "Top right", "Top left"];
@@ -3432,8 +3570,8 @@ fn follow_path(cur: &[Option<(f32, f32)>], half: f32, fps: f32, init: (f32, f32)
 
 impl FxSettings {
     fn to_line(self) -> String {
-        format!("fx={} {} {} {} {} {} {} {}\n", self.cursor_hl as u8, self.click_rings as u8, self.cam_show as u8, self.cam_pos,
-            self.cam_size, self.cam_shape, self.cam_blur as u8, self.cam_mirror as u8)
+        format!("fx={} {} {} {} {} {} {} {} {}\n", self.cursor_hl as u8, self.click_rings as u8, self.cam_show as u8, self.cam_pos,
+            self.cam_size, self.cam_shape, self.cam_blur as u8, self.cam_mirror as u8, self.key_caps as u8)
     }
     fn from_line(v: &str) -> FxSettings {
         let p: Vec<&str> = v.split_whitespace().collect();
@@ -3443,7 +3581,7 @@ impl FxSettings {
         FxSettings {
             cursor_hl: b(0, d.cursor_hl), click_rings: b(1, d.click_rings), cam_show: b(2, d.cam_show),
             cam_pos: p.get(3).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(3), cam_size: sz.clamp(0.1, 0.45),
-            cam_shape: p.get(5).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(2), cam_blur: b(6, d.cam_blur), cam_mirror: b(7, d.cam_mirror),
+            cam_shape: p.get(5).and_then(|s| s.parse::<u8>().ok()).unwrap_or(0).min(2), cam_blur: b(6, d.cam_blur), cam_mirror: b(7, d.cam_mirror), key_caps: b(8, d.key_caps),
         }
     }
 }
@@ -3453,6 +3591,8 @@ fn smoothstep(t: f32) -> f32 { let t = t.clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t
 /// Everything needed to render output frame `f`, snapshotted from the edit (cheap to share
 /// with the preview decoder and the export workers via Arc).
 struct RenderCtx {
+    /// v1.9.0: shortcut captions (frame, text), sorted; shown for `key_hold` frames from their frame
+    keys: Vec<(u32, String)>, key_hold: u32,
     src: Arc<Source>, map: Vec<u32>, ov: Vec<Overlay>, fx: FxSettings,
     zoom: Vec<[f32; 3]>, // per output frame: scale, cx, cy (empty = no zoom anywhere)
     ring_n: u32,
@@ -3510,11 +3650,13 @@ impl RenderCtx {
         let fx = edit.fx;
         let evfx = src.has_ev() && (fx.cursor_hl || fx.click_rings);
         let camfx = fx.cam_show && src.cam.is_some();
-        if edit.ov.is_empty() && !evfx && !camfx { return None; }
+        let keyfx = fx.key_caps && !edit.keys.is_empty();
+        if edit.ov.is_empty() && !evfx && !camfx && !keyfx { return None; }
         let mut map = Vec::with_capacity(edit.total() as usize);
         for s in &edit.segs { for k in 0..s.len() { map.push(s.src_at(k)); } }
         let ev = out_events(src, edit); // v1.4.1
-        let mut c = RenderCtx { src: src.clone(), map, ov: edit.ov.clone(), fx, zoom: vec![], ring_n: (src.fps / 2).max(3), ev, need: vec![] };
+        let keys: Vec<(u32, String)> = if fx.key_caps { edit.keys.iter().map(|k| (k.frame, k.text.clone())).collect() } else { vec![] };
+        let mut c = RenderCtx { keys, key_hold: (src.fps as f32 * 1.5) as u32, src: src.clone(), map, ov: edit.ov.clone(), fx, zoom: vec![], ring_n: (src.fps / 2).max(3), ev, need: vec![] };
         c.build_zoom();
         c.build_need();
         Some(Arc::new(c))
@@ -3522,6 +3664,14 @@ impl RenderCtx {
 
     // v1.4.1: events come from the folded per-output-frame table (repeats already cleared)
     fn ev_at(&self, f: u32) -> Ev { self.ev.get(f as usize).copied().unwrap_or_default() }
+    /// v1.9.0: the shortcut caption visible at output frame `f` (the latest one started within
+    /// the hold time).
+    fn key_at(&self, f: u32) -> Option<&str> {
+        let i = self.keys.partition_point(|k| k.0 <= f);
+        let k = self.keys.get(i.checked_sub(1)?)?;
+        (f - k.0 < self.key_hold).then_some(k.1.as_str())
+    }
+
     fn click_at(&self, g: u32) -> bool { let e = self.ev_at(g); e.f & EV_CLICK != 0 && e.f & EV_VIS != 0 }
 
     /// v1.4.1 PERF: v1.4.0's needs() scanned every overlay and `ring_n` frames of click history
@@ -3537,6 +3687,7 @@ impl RenderCtx {
         if evfx && self.fx.click_rings {
             for g in 0..n { if self.click_at(g as u32) { add(g, g + self.ring_n as usize); } }
         }
+        for k in &self.keys { add(k.0 as usize, k.0 as usize + self.key_hold as usize); } // v1.9.0
         let mut need = Vec::with_capacity(n);
         let mut run = 0i32;
         for (f, dv) in d.iter().take(n).enumerate() {
@@ -3596,6 +3747,7 @@ impl RenderCtx {
         if (f as usize) >= self.map.len() { return false; }
         if self.fx.cam_show && self.src.cam.is_some() { return true; }
         if self.zoom_at(f)[0] > 1.001 { return true; }
+        if self.key_at(f).is_some() { return true; }
         if self.ov.iter().any(|o| o.active(f) && !matches!(o.kind, OvKind::Zoom { .. })) { return true; }
         if !self.ev.is_empty() {
             if self.fx.cursor_hl && self.ev_at(f).f & EV_VIS != 0 { return true; }
@@ -3672,6 +3824,14 @@ impl RenderCtx {
             let (cw, ch) = (w as f32 / z[0], h as f32 / z[0]);
             let (x0, y0) = ((z[1] * w as f32 - cw / 2.0).clamp(0.0, w as f32 - cw), (z[2] * h as f32 - ch / 2.0).clamp(0.0, h as f32 - ch));
             rgb = crop_scale(&rgb, w, h, x0, y0, cw, ch);
+        }
+        // 4b. v1.9.0: shortcut caption, bottom centre of the output (never zoomed)
+        if let Some(t) = self.key_at(f) {
+            let mut im = Img { px: &mut rgb, w, h };
+            let tp = (0.045 * h as f32).clamp(16.0, 52.0);
+            let bh = tp * 1.6;
+            let bw = text_width(t, tp) + bh * 0.5;
+            im.callout((w as f32 - bw) / 2.0, h as f32 - bh - 0.06 * h as f32, bw, bh, t, [52, 56, 66]);
         }
         // 5. webcam picture-in-picture, composited in output space (never zoomed)
         if self.fx.cam_show {
@@ -5181,7 +5341,7 @@ impl App {
 
 #[derive(Clone)]
 struct Ui {
-    win: Window, rec_full: Button, rec_region: Button, fps: Choice, quality: Choice, half: CheckButton, cursor: CheckButton,
+    win: Window, rec_full: Button, rec_region: Button, fps: Choice, quality: Choice, half: CheckButton, cursor: CheckButton, keys: CheckButton,
     mic: Choice, sys: CheckButton, open: Button, save: Button, exp_mkv: Button, exp_mov: Button, exp_mp4: Button, exp_gif: Button, exp_wav: Button,
     preview: Frame, play: Button, time: Frame, cut: Button, ifreeze: Button, fsecs: Spinner, freeze_sel: Button, marker: Button,
     undo: Button, redo: Button, narr: Button, fitz: Button,
@@ -5792,11 +5952,30 @@ fn effects_dialog(app: &Shared, ui: &Ui) {
         for mut wd in [cam.as_base_widget(), pos.as_base_widget(), shape.as_base_widget(), size.as_base_widget(), blur.as_base_widget(), mirror.as_base_widget()] { wd.deactivate(); }
         dlg_info(296, 500, 20, "No webcam was recorded (RECORD › Webcam).");
     }
+    let ncaps = app.borrow().proj.as_ref().map(|p| p.edit.keys.len()).unwrap_or(0);
+    let mut caps = CheckButton::new(16, 306, 468, 26, format!("Show shortcut captions ({ncaps} recorded: Ctrl/Alt/Win key combinations)").as_str());
+    caps.set_checked(fx.key_caps);
+    if ncaps == 0 { caps.deactivate(); }
+    let mut delcaps = btn("Delete captions", "Remove every recorded shortcut caption from this project (undoable)", None); delcaps.resize(16, 344, 140, 32);
+    if ncaps == 0 { delcaps.deactivate(); }
     let mut cancel = btn("Cancel", "", None); cancel.resize(262, 344, 100, 32);
     let mut ok = btn("Apply", "", Some(C_ACCENT)); ok.resize(372, 344, 112, 32);
-    if run_modal(&mut w, &mut [(cancel, 0), (ok, 1)]) != 1 { return; }
+    let code = run_modal(&mut w, &mut [(cancel, 0), (ok, 1), (delcaps, 2)]);
+    if code == 2 { // v1.9.0
+        let mut a = app.borrow_mut();
+        if a.proj.as_ref().map(|p| !p.edit.keys.is_empty()).unwrap_or(false) {
+            a.push_undo();
+            if let Some(p) = a.proj.as_mut() { p.edit.keys.clear(); }
+            a.after_edit();
+            a.status = "Shortcut captions deleted (Ctrl+Z to undo)".into();
+        }
+        drop(a);
+        refresh(app, ui);
+        return;
+    }
+    if code != 1 { return; }
     let nf = FxSettings { cursor_hl: hl.is_checked(), click_rings: rings.is_checked(), cam_show: cam.is_checked(), cam_pos: pos.value().clamp(0, 3) as u8,
-        cam_size: size.value() as f32, cam_shape: shape.value().clamp(0, 2) as u8, cam_blur: blur.is_checked(), cam_mirror: mirror.is_checked() };
+        cam_size: size.value() as f32, cam_shape: shape.value().clamp(0, 2) as u8, cam_blur: blur.is_checked(), cam_mirror: mirror.is_checked(), key_caps: caps.is_checked() };
     let mut a = app.borrow_mut();
     if a.proj.as_ref().map(|p| p.edit.fx != nf).unwrap_or(false) {
         a.push_undo();
@@ -6123,6 +6302,7 @@ fn begin_recording(app: &Shared, ui: &Ui, region: Rect) {
         half: ui.half.is_checked(), cursor: ui.cursor.is_checked(), mic, sys: ui.sys.is_checked(), dir: rec_dir(),
         cam: match ui.cam.value() { i if i >= 1 => app.borrow().cams.get(i as usize - 1).map(|c| Some(c.0.clone())), _ => None },
         live_fx: ui.live_fx.is_checked().then(load_voice_fx).filter(|f| f.active()),
+        keys: ui.keys.is_checked(),
     };
     {
         let mut a = app.borrow_mut();
@@ -6226,14 +6406,16 @@ fn stop_recording(app: &Shared, ui: &Ui) {
     let dropped = rec.sh.dups.load(Relaxed);
     let res = rec.finish();
     abort_ctl(app, ui);
-    match res.and_then(|RecOut { frames, mic, sys, warn }| {
+    match res.and_then(|RecOut { frames, mic, sys, warn, keys }| {
         let err = err.clone().or(warn);
         let src = Arc::new(Source::open(&dir, dims.0, dims.1, fps)?);
         let mut tracks = Vec::new();
         // Separate tracks: mic and system audio can be muted/replaced/re-recorded independently.
         if let Some((ch, m)) = mic { tracks.push(Track { name: "Mic".into(), ch, data: Arc::new(m), gain: 1.0, muted: false }); }
         if let Some((ch, v)) = sys { tracks.push(Track { name: "System".into(), ch, data: Arc::new(v), gain: 1.0, muted: false }); }
-        let mut p = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: src.count() }], tracks, ..Default::default() }, src, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
+        let n = src.count();
+        let keys: Vec<KeyCap> = keys.into_iter().filter(|k| k.0 < n).map(|(frame, t)| KeyCap { frame, text: keycap_text(&t) }).filter(|k| !k.text.is_empty()).collect();
+        let mut p = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: n }], tracks, keys, ..Default::default() }, src, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
         p.save()?;
         clear_rec_spill(&dir); // v1.4.0: tracks are in WAVs now; drop raw spill + recovery marker
         Ok((p, frames, err))
@@ -7114,7 +7296,9 @@ Linux: needs PulseAudio or PipeWire. Use headphones to keep speaker sound out of
     let mut live_fx = CheckButton::default().with_label("Live voice FX");
     live_fx.set_tooltip("Polish the mic while recording: noise reduction, gate, EQ, de-esser, compressor.\n\
 Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
-    r.fixed(&mic, 240); r.fixed(&sys, 112); r.fixed(&live_fx, 120);
+    let mut keys = CheckButton::default().with_label("Shortcuts");
+    keys.set_tooltip("Show keyboard shortcuts (Ctrl / Alt / Win + a key) as captions in the video.\nOnly such combinations are recorded: typing, capital letters and passwords are never captured.\nOff by default; hide or delete the captions later in ANNOTATE > Effects...");
+    r.fixed(&mic, 240); r.fixed(&sys, 112); r.fixed(&live_fx, 120); r.fixed(&keys, 100);
     end_row(&mut col, r);
 
     // Row 2: project + export
@@ -7251,7 +7435,7 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     win.end();
     win.make_resizable(true);
     for mut c in [fps.clone(), quality.clone(), mic.clone(), track.clone(), speed.clone(), cam.clone(), ov_color.clone()] { c.set_color(rgb(C_PANEL)); c.set_label_size(13); c.set_text_size(13); }
-    let ui = Ui { win, rec_full, rec_region, fps, quality, half, cursor, mic, sys, open, save, exp_mkv, exp_mov, exp_mp4, exp_gif, exp_wav,
+    let ui = Ui { win, rec_full, rec_region, fps, quality, half, cursor, keys, mic, sys, open, save, exp_mkv, exp_mov, exp_mp4, exp_gif, exp_wav,
         preview, play, time, cut, ifreeze, fsecs, freeze_sel, undo, redo, narr, fitz, marker, track, mute, gain, shl, shr, newt, import,
         replace, remove, timeline, status, new, speed, speed_mute, speed_btn, find_dead, rm_dead, compact, comp, norm, meter,
         cam, live_fx, voicefx, duck, tools, ov_color, ov_del, ov_text, ov_time, autozoom, effects };
@@ -7719,7 +7903,7 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
     // v1.4.0: synthetic webcam + real input events (xdotool, when installed) during the take
     std::env::set_var("SCREENREEL_FAKE_CAM", "1");
     let rec = Recorder::start(RecConfig { region, fps: 30, quality: 80, s444: false, half: false, cursor: true, mic: None, sys, dir: dir.clone(),
-        cam: Some(None), live_fx: None })?;
+        cam: Some(None), live_fx: None, keys: true })?;
     println!("capture: {}x{} shm={} cam={}", rec.dims.0, rec.dims.1, rec.shm, rec.has_cam);
     if let Some(e) = &rec.sys_error { return Err(format!("system audio: {e}")); }
     if let Some(e) = &rec.cam_error { return Err(format!("webcam: {e}")); }
@@ -7730,12 +7914,25 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         thread::sleep(Duration::from_secs_f64((secs * 0.3).min(1.0)));
         let _ = std::process::Command::new("xdotool").args(["mousemove", "50", "40", "mousedown", "1", "sleep", "0.1", "mouseup", "1"]).status();
         let _ = std::process::Command::new("xdotool").args(["keydown", "a", "sleep", "0.1", "keyup", "a"]).status();
+        // v1.9.0: shortcut capture: two chords must be recorded; plain typing, a capital (Shift+b)
+        // and a letter typed with AltGr-less modifiers off must not be
+        let _ = std::process::Command::new("xdotool").args(["type", "--delay", "60", "hello"]).status();
+        let _ = std::process::Command::new("xdotool").args(["keydown", "shift", "keydown", "b", "sleep", "0.1", "keyup", "b", "keyup", "shift"]).status();
+        let _ = std::process::Command::new("xdotool").args(["keydown", "ctrl", "keydown", "s", "sleep", "0.12", "keyup", "s", "keyup", "ctrl"]).status();
+        thread::sleep(Duration::from_millis(150));
+        let _ = std::process::Command::new("xdotool").args(["keydown", "ctrl", "keydown", "shift", "keydown", "Left", "sleep", "0.12", "keyup", "Left", "keyup", "shift", "keyup", "ctrl"]).status();
         let _ = std::process::Command::new("xdotool").args(["mousemove", "200", "150"]).status();
     }
     thread::sleep(Duration::from_secs_f64((secs - t0.elapsed().as_secs_f64()).max(0.2)));
     let dups = rec.sh.dups.load(Relaxed);
     let (dims, fps) = (rec.dims, rec.fps);
-    let RecOut { frames, sys: sys_trk, .. } = rec.finish()?;
+    let RecOut { frames, sys: sys_trk, keys: rec_keys, .. } = rec.finish()?;
+    if xdo {
+        let names: Vec<&str> = rec_keys.iter().map(|k| k.1.as_str()).collect();
+        assert_eq!(names, ["Ctrl+S", "Ctrl+Shift+Left"], "only chords may be captured (never plain typing or capitals)");
+        assert!(rec_keys.iter().all(|k| k.0 < frames) && rec_keys[0].0 <= rec_keys[1].0, "caption frames out of order");
+        println!("shortcuts: captured {names:?}; typing and Shift+letter ignored");
+    }
     println!("recorded {frames} frames in {:.2}s (dups {dups})", t0.elapsed().as_secs_f64());
     let src = Arc::new(Source::open(&dir, dims.0, dims.1, fps)?);
     let spf = src.spf();
@@ -7785,7 +7982,7 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
     for bad in ["Z 0 10 0 0 1 1 ffffff NaN 1", "T 5 2 0 0 1 1 ffffff|x", "Q 0 1 0 0 1 1 0", "A 0 10 0 0 9 1 ffffff", "S 0 10 0 0 1 1 zz 1"] {
         assert!(Overlay::from_line(bad).is_err(), "accepted bad overlay {bad}");
     }
-    let fxs = FxSettings { cursor_hl: true, click_rings: false, cam_show: true, cam_pos: 2, cam_size: 0.3, cam_shape: 1, cam_blur: true, cam_mirror: false };
+    let fxs = FxSettings { cursor_hl: true, click_rings: false, cam_show: true, cam_pos: 2, cam_size: 0.3, cam_shape: 1, cam_blur: true, cam_mirror: false, key_caps: true };
     assert_eq!(FxSettings::from_line(fxs.to_line().trim_end().strip_prefix("fx=").unwrap()), fxs);
     // Ripple edits move overlays with the picture
     {
@@ -7915,12 +8112,13 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         for ext in MEDIA_EXTS { if dir.join(format!("frames.{ext}")).exists() { std::fs::copy(dir.join(format!("frames.{ext}")), pd.join(format!("frames.{ext}"))).map_err(es)?; } }
         let ps = Arc::new(Source::open(&pd, dims.0, dims.1, fps)?);
         let tr = Track { name: "Voice".into(), ch: 1, data: Arc::new(vec![100i16; n as usize * spf]), gain: 1.0, muted: false };
-        let mut pr = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: n }], tracks: vec![tr], ov: ov_all.clone(), fx: fxs, markers: vec![Marker { frame: 5, name: "Intro".into() }, Marker { frame: n - 2, name: "The end".into() }] }, src: ps, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
+        let mut pr = Project { edit: Edit { segs: vec![Seg::Src { start: 0, len: n }], tracks: vec![tr], ov: ov_all.clone(), fx: fxs, markers: vec![Marker { frame: 5, name: "Intro".into() }, Marker { frame: n - 2, name: "The end".into() }], keys: vec![KeyCap { frame: 7, text: "Ctrl+Shift+S".into() }, KeyCap { frame: n - 3, text: "Alt+F4".into() }] }, src: ps, undo: vec![], redo: vec![], dirty: true, saved: vec![], asv: AutosaveState::default() };
         pr.save()?;
         let l = Project::load(&pd)?;
         assert_eq!(l.edit.ov, ov_all.iter().filter(|o| o.start < n).cloned().map(|mut o| { o.end = o.end.min(n); o }).collect::<Vec<_>>());
         assert_eq!(l.edit.fx, fxs);
         assert_eq!(l.edit.markers, pr.edit.markers, "markers must survive save/load"); // v1.5.0
+        assert_eq!(l.edit.keys, pr.edit.keys, "shortcut captions must survive save/load"); // v1.9.0
         assert!(!has_newer_autosave(&pd));
         thread::sleep(Duration::from_millis(20));
         pr.edit.ov.truncate(2);
@@ -8289,6 +8487,45 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         let cm = out.join("selftest_cancel.mkv");
         assert!(export_mkv(&cm, &src, &p2.edit, &AtomicU32::new(0), &AtomicBool::new(true), (0, 1000)).is_err());
         assert!(!cm.exists() && !cm.with_extension("mkv.part").exists(), "cancelled MKV left files");
+    }
+    // v1.9.0: shortcut captions: chord rules, remap on cut, render window, save format
+    {
+        assert_eq!(chord_label(MOD_CTRL, "S").as_deref(), Some("Ctrl+S"));
+        assert_eq!(chord_label(MOD_CTRL | MOD_SHIFT | MOD_ALT, "Left").as_deref(), Some("Ctrl+Alt+Shift+Left"));
+        assert_eq!(chord_label(MOD_SUPER, "D").as_deref(), Some(if cfg!(windows) { "Win+D" } else { "Super+D" }));
+        assert_eq!(chord_label(0, "A"), None, "plain typing must never be captured");
+        assert_eq!(chord_label(MOD_SHIFT, "A"), None, "capital letters must never be captured");
+        assert_eq!(keysym_name(0x73).as_deref(), Some("S"));
+        assert_eq!(keysym_name(0xffc2).as_deref(), Some("F5"));
+        assert_eq!(keysym_name(0x40), None, "symbols outside the whitelist are ignored");
+        assert_eq!(keysym_name(0x00e9), None);
+        assert_eq!(vk_name(0x53).as_deref(), Some("S"));
+        assert_eq!(vk_name(0x7b).as_deref(), Some("F12"));
+        assert_eq!(vk_name(0xba), None);
+        assert_eq!(keycap_text("Ctrl+S\n|x y"), "Ctrl+Sxy", "project text is reduced to chord characters");
+        let base = Edit { segs: p2.edit.segs.clone(), fx: FxSettings { click_rings: false, cursor_hl: false, cam_show: false, key_caps: true, ..Default::default() }, ..Default::default() };
+        let n = base.total();
+        assert!(n > 60, "selftest project too short");
+        // remap: captions inside a cut go with it, later ones shift
+        let mut c = base.clone();
+        c.keys = [5u32, 20, 40].iter().map(|&f| KeyCap { frame: f, text: "Ctrl+Z".into() }).collect();
+        c.cut(15, 30, src.spf());
+        assert_eq!(c.keys.iter().map(|k| k.frame).collect::<Vec<_>>(), [5, 25], "captions must ride along with a cut");
+        // render window
+        let mut e = base.clone();
+        e.keys = vec![KeyCap { frame: 10, text: "Ctrl+S".into() }];
+        let ctx = RenderCtx::new(&src, &e).ok_or("captions must create a render context")?;
+        let hold = ctx.key_hold;
+        assert!(hold >= 2);
+        assert_eq!((ctx.key_at(9), ctx.key_at(10), ctx.key_at(10 + hold - 1), ctx.key_at(10 + hold)), (None, Some("Ctrl+S"), Some("Ctrl+S"), None));
+        for f in 0..n { assert_eq!(ctx.needs(f), ctx.needs_slow(f), "needs() mismatch at {f}"); }
+        assert!(ctx.needs(10) && ctx.needs(10 + hold - 1) && !ctx.needs(10 + hold) && !ctx.needs(9));
+        let shown = ctx.frame_jpeg(10)?;
+        assert_ne!(shown, src.read(ctx.map[10])?, "badge must change the picture");
+        assert_eq!(ctx.frame_jpeg(10 + hold)?, src.read(ctx.map[(10 + hold) as usize])?, "frames outside the window stay byte copies");
+        let mut off = e.clone(); off.fx.key_caps = false;
+        assert!(RenderCtx::new(&src, &off).is_none(), "hidden captions must not force a re-encode");
+        println!("captions: chord rules, cut remap, 1.5 s badge window, hide switch ok");
     }
     // v1.3.1: ffmpeg runs as a polled, cancellable child with -progress (when installed)
     if let Some(ff) = find_ffmpeg() {

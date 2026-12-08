@@ -1,12 +1,12 @@
-# ScreenReel v1.8.0 — User & Developer Guide
+# ScreenReel v1.9.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.8.0.rs` (single file, about 8,450 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.8.0.sh` |
-| CI | `.github/workflows/screenreel_v1.8.0.yml` |
+| Source | `screenreel_v1.9.0.rs` (single file, about 8,700 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.9.0.sh` |
+| CI | `.github/workflows/screenreel_v1.9.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -29,7 +29,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Level meter | Stereo output peak meter with peak hold, next to the time display. |
 | Auto-duck (v1.4.0) | Lowers a music or system-audio track automatically while you speak, with smooth attack and release. |
 | Webcam overlay (v1.4.0) | Records a webcam alongside the screen and shows it picture-in-picture: circle, rounded or square, any corner, adjustable size, optional background blur and mirroring. |
-| Cursor effects and auto zoom (v1.4.0) | Records where the pointer is, when you click and when you type (never which key). Adds click rings, a cursor highlight, and **Auto zoom**, which zooms and pans smoothly to where you click and type. |
+| Cursor effects and auto zoom (v1.4.0) | Records where the pointer is, when you click and when you type (never which key; the opt-in shortcut captions of v1.9.0 record only Ctrl/Alt/Win combinations, see Shortcut captions). Adds click rings, a cursor highlight, and **Auto zoom**, which zooms and pans smoothly to where you click and type. |
 | Annotations (v1.4.0) | Text callouts, arrows, blur and pixelate boxes (hide passwords and keys), numbered step markers and manual zoom regions. Drawn directly on the preview, timed on the timeline, undoable. |
 | Autosave and crash recovery (v1.4.0) | Unsaved edits are autosaved every 60 s. A recording interrupted by a crash or power cut is recovered on next start. |
 | Speed up selection | Plays the selected range 1.25× to 16× faster. Video skips frames losslessly. Audio is time-compressed with its pitch kept (WSOLA), or muted if you prefer. |
@@ -37,6 +37,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Compact project | Rewrites the recording so it keeps only the frames your edit uses. Cut footage and dead air stop taking disk space. |
 | Narration re-record | Plays the video and records the mic over the selection (or from the playhead to the end), replacing that part of the track. |
 | Audio tracks | Add, swap, remove, mute, set gain (0–200 %) and nudge by ±1 frame. Imports WAV, MP3, FLAC, OGG, M4A/AAC and the audio from MP4, MKV or MOV files. |
+| Shortcut captions (v1.9.0) | Tick **RECORD › Shortcuts** before recording to show keyboard shortcuts (for example `Ctrl+Shift+S`) as a caption badge at the bottom of the picture for 1.5 s. Only Ctrl / Alt / Win combinations are recorded (see Privacy below). **ANNOTATE › Effects…** hides or deletes them. |
 | Export | **MKV**: instant, no video re-encode. **MOV**: lossless remux through ffmpeg. **MP4**: H.264 re-encode through ffmpeg, on the GPU when available. **GIF** (v1.8.0): the selected range as an animated GIF through ffmpeg. **WAV**: the audio mix. |
 | Projects | **New**, **Open…** and **Save**. Saved as a folder you can reopen. Undo/redo keeps up to 64 steps (fewer on very long tracks; see §8). |
 
@@ -57,7 +58,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.8.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.8.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.9.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.9.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -673,7 +674,25 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 
 ---
 
+### Shortcut captions (v1.9.0)
+
+RECORD › **Shortcuts** is **off by default**. When it is on, ScreenReel notes when you press a **Ctrl, Alt or Win (Super) combination with a key from a short list**: A–Z, 0–9, F1–F12, Enter, Esc, Tab, Space, Backspace, Del, the arrow keys, Home, End, PageUp and PageDown. Each one becomes a caption such as `Ctrl+Shift+S` that appears at the bottom centre of the picture for 1.5 s. The badge is drawn after any zoom, so it is never magnified or cropped.
+
+**Privacy rules, built in:**
+- Plain typing is never recorded. Neither are capital letters (Shift+letter), symbols, or any key combination that does not include Ctrl, Alt or Win. Typed text and passwords therefore cannot be reconstructed from a project.
+- On Windows, any key pressed while the right Alt key is held is ignored, because that is AltGr (it reports as Ctrl+Alt) and many layouts type `@ { } \` with it.
+- Shortcuts made while a recording is paused are dropped.
+- The video's `.ev` stream is unchanged: it still stores only *that* a key was pressed, never which.
+- Captions are saved in `project.txt` as `key=<frame> <text>` lines, so they are part of the project (and of undo, autosave and ripple edits). Cuts delete the captions inside them. **Effects… › Show shortcut captions** switches them off for preview and export, and **Delete captions** removes them from the project (undoable).
+
+Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym of the key must be one of the list above); a project recovered after a crash has no captions (they are kept in memory until Stop); a caption is shown for 1.5 s and a newer one replaces an older one.
+
 ## 9. Changelog
+
+**1.9.0** (2026-12-08), opt-in shortcut captions:
+- New: **RECORD › Shortcuts** (off by default) records Ctrl/Alt/Win chords from a key whitelist and draws them as a caption badge for 1.5 s. Plain typing, Shift+letter and Windows AltGr are never captured; paused input is dropped. Stored as editable `key=` project lines, remapped by cuts, freezes and speed-ups. Effects… can hide or delete them
+- Internal: `chord_label`, `keysym_name` (Linux) and `vk_name` (Windows) are pure functions covered by the selftest; `FxSettings` gained `key_caps` (9th field of the `fx=` line; older projects default to on); `RenderCtx` gained a sorted caption list, `key_at()` and the matching `need` spans
+- `--selftest` records a real take while xdotool types `hello`, Shift+b, Ctrl+S and Ctrl+Shift+Left, and asserts that exactly `Ctrl+S` and `Ctrl+Shift+Left` were captured. It also checks the chord rules, cut remap, the 1.5 s window against `needs_slow`, byte-copy of frames outside it, the hide switch, and save/load
 
 **1.8.0** (2026-12-08), GIF export of a selected range:
 - New: **GIF · selection** export button. Exports the timeline selection (or the whole timeline), up to 60 s, as a looping animated GIF with a width cap (480/640/800/1024, never upscales) and 10/15/20 fps. Two-pass ffmpeg palette (`palettegen` + `paletteuse`) for clean colours without holding the clip in memory. Effects inside the range are rendered into it
