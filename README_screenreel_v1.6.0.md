@@ -1,12 +1,12 @@
-# ScreenReel v1.5.0 — User & Developer Guide
+# ScreenReel v1.6.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.5.0.rs` (single file, about 8,100 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.5.0.sh` |
-| CI | `.github/workflows/screenreel_v1.5.0.yml` |
+| Source | `screenreel_v1.6.0.rs` (single file, about 8,200 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.6.0.sh` |
+| CI | `.github/workflows/screenreel_v1.6.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -57,7 +57,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.5.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.5.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.6.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.6.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -280,7 +280,16 @@ How it works: a sped-up range is a `Fast` segment that plays every *n*th recorde
 
 ### Removing dead air
 
-1. Click **Find dead air…** and enter the minimum length to remove (default 2 s, minimum 0.3 s).
+1. Click **Find dead air…** and pick a preset (v1.6.0), then adjust it if you like:
+
+   | Preset | Shortest pause | Kept each side | Picture |
+   |---|---|---|---|
+   | Tight | 0.8 s | 0.1 s | must be still |
+   | **Natural** (default, same as v1.5) | 2 s | 0.2 s | must be still |
+   | Long pauses only | 5 s | 0.3 s | must be still |
+   | Audio-only pauses | 1 s | 0.15 s | **ignored** |
+
+   You can also set the shortest pause (0.3 s to 3600 s), the padding that stays on each side of a cut (0 to 5 s) and the silence threshold (−70 to −20 dBFS, default −45; raise it toward −36 in a noisy room). Audio-only mode never decodes the picture, so it is faster and suits talking heads, slides and podcasts, where the screen keeps changing but you still want the pauses out.
 2. The scan runs in the background, with progress on the status line. Matching regions turn red.
 3. Click **Remove dead air (N)** to cut them all as one undo step.
 
@@ -656,6 +665,11 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 ---
 
 ## 9. Changelog
+
+**1.6.0** (2026-12-08), silence-cut presets:
+- New: **Find dead air…** opens a preset picker (Tight, Natural, Long pauses only, Audio-only pauses) with the shortest pause, the padding kept on each side, the silence threshold and an "ignore the picture" switch all adjustable. Natural reproduces the v1.5 behaviour
+- New: **audio-only scan**, which skips every JPEG decode
+- `--selftest` checks the preset table, the dB-to-peak conversion (−45 dBFS equals the old default), that Tight finds a 1.5 s pause which Long pauses ignores, and that audio-only agrees with the picture-aware scan on a static screen
 
 **1.5.0** (2026-12-08), chapter markers:
 - New: **chapter markers.** `M` / ⚑ Marker adds or removes one at the playhead, `Shift+M` renames it. They are drawn in the ruler, follow ripple edits (cut, freeze, speed-up), are part of undo and the project file, and need no new dependency

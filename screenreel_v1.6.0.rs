@@ -1,5 +1,5 @@
-//! ScreenReel v1.5.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.5.0.rs
+//! ScreenReel v1.6.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.6.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,9 @@
 //!
 //! Changelog
 //! ---------
+//! 1.6.0  Silence-cut presets: Find dead air opens a preset picker (Tight / Natural / Long
+//!        pauses / Audio-only) with adjustable length, padding, threshold; audio-only mode
+//!        skips the picture test and every JPEG decode.
 //! 1.5.0  Chapter markers: M / Shift+M / the Marker button; gold flags in the ruler; markers
 //!        follow ripple edits and undo; saved as `marker=` lines; exported as MKV chapters
 //!        (MOV/MP4 via ffmpeg) plus a YouTube-style `<file>.chapters.txt`.
@@ -106,8 +109,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.5.0";
-const FILE_TAG: &str = "screenreel_v1.5.0";
+const VERSION: &str = "1.6.0";
+const FILE_TAG: &str = "screenreel_v1.6.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -4138,12 +4141,31 @@ enum JobOut {
 
 /// Dead-air scan parameters (output-frame units after conversion).
 #[derive(Clone, Copy)]
-struct DeadCfg { min_frames: u32, pad_frames: u32, /** full-scale 0..1 */ silence_peak: f32, px_diff: u8, still_frac: f64 }
+struct DeadCfg { min_frames: u32, pad_frames: u32, /** full-scale 0..1 */ silence_peak: f32, px_diff: u8, still_frac: f64,
+    /// v1.6.0: audio-only mode (talking heads, slides, podcasts): the picture is not examined,
+    /// so no JPEG is decoded and silence alone makes a pause
+    ignore_picture: bool }
+
+/// v1.6.0: silence-cut presets: (name, minimum seconds, padding seconds, threshold dBFS, ignore picture)
+const DEAD_PRESETS: [(&str, f64, f64, f64, bool); 4] = [
+    ("Tight: cut pauses over 0.8 s, 0.1 s kept each side", 0.8, 0.10, -45.0, false),
+    ("Natural: pauses over 2 s, 0.2 s kept (the v1.5 default)", 2.0, 0.20, -45.0, false),
+    ("Long pauses only: over 5 s, 0.3 s kept", 5.0, 0.30, -45.0, false),
+    ("Audio-only pauses: over 1 s, picture ignored", 1.0, 0.15, -45.0, true),
+];
+
+/// Seconds/dB settings -> frame-based scan config (clamped so bad input can't misbehave).
+fn dead_cfg(secs: f64, pad_secs: f64, db: f64, ignore_picture: bool, fps: u32) -> DeadCfg {
+    let fps = fps.max(1) as f64;
+    DeadCfg { min_frames: (secs.clamp(0.3, 3600.0) * fps).round() as u32,
+        pad_frames: (pad_secs.clamp(0.0, 5.0) * fps).round() as u32,
+        silence_peak: 10f32.powf(db.clamp(-70.0, -20.0) as f32 / 20.0), ignore_picture, ..DeadCfg::default() }
+}
 
 impl Default for DeadCfg {
     // -45 dBFS peak counts as silence; >0.05 % of sampled pixels changing by >40/255
     // relative to the start of the still run counts as motion (cursor drift alone does not).
-    fn default() -> Self { DeadCfg { min_frames: 60, pad_frames: 6, silence_peak: 0.0056, px_diff: 40, still_frac: 0.0005 } }
+    fn default() -> Self { DeadCfg { min_frames: 60, pad_frames: 6, silence_peak: 0.0056, px_diff: 40, still_frac: 0.0005, ignore_picture: false } }
 }
 
 /// Find output-frame ranges where the audible mix is silent AND the picture is static.
@@ -4190,7 +4212,8 @@ fn find_dead_air(src: &Source, edit: &Edit, cfg: DeadCfg, progress: &AtomicU32, 
         let quiet = silent(f);
         if !quiet { anchor = None; }
         let (off, _) = src.entry(sf).ok_or("missing frame")?;
-        let still = quiet && match &anchor {
+        // v1.6.0: audio-only mode skips the picture test (and every JPEG decode) entirely
+        let still = quiet && (cfg.ignore_picture || match &anchor {
             Some((ao, ..)) if *ao == off => true,
             Some((_, argb, w, h)) => {
                 let (rgb, w2, h2) = decode_jpeg_rgb(&src.read(sf)?)?;
@@ -4199,7 +4222,7 @@ fn find_dead_air(src: &Source, edit: &Edit, cfg: DeadCfg, progress: &AtomicU32, 
                 s
             }
             None => { let (rgb, w, h) = decode_jpeg_rgb(&src.read(sf)?)?; anchor = Some((off, rgb, w, h)); false }
-        };
+        });
         let dead = still; // `still` already implies `quiet`
         match (dead, run_start) {
             (true, None) => run_start = Some(f),
@@ -6534,6 +6557,41 @@ fn spawn_job(app: &Shared, ui: &Ui, label: &str, f: impl FnOnce(&AtomicU32, &Ato
     refresh(app, ui);
 }
 
+/// v1.6.0: preset picker for the dead-air finder; every value stays adjustable.
+fn dead_dialog(fps: u32) -> Option<DeadCfg> {
+    let mut w = Window::default().with_size(520, 300).with_label("Find dead air");
+    dlg_title(520, "Find dead air");
+    dlg_info(38, 520, 36, "Stretches where every audible track is silent. Pick a preset, then adjust if needed. Results are shown in red; use Remove dead air to cut them.");
+    Frame::new(16, 82, 100, 26, "Preset").with_align(Align::Left | Align::Inside);
+    let mut preset = Choice::new(120, 82, 384, 26, None);
+    for (n, ..) in DEAD_PRESETS.iter() { preset.add_choice(&esc(&n.replace(['/', '|'], " "))); }
+    preset.set_color(rgb(C_PANEL));
+    Frame::new(16, 116, 150, 26, "Shortest pause (s)").with_align(Align::Left | Align::Inside);
+    let mut secs = Spinner::new(170, 116, 90, 26, None);
+    secs.set_range(0.3, 3600.0); secs.set_step(0.1);
+    Frame::new(270, 116, 150, 26, "Keep each side (s)").with_align(Align::Left | Align::Inside);
+    let mut pad = Spinner::new(414, 116, 90, 26, None);
+    pad.set_range(0.0, 5.0); pad.set_step(0.05);
+    Frame::new(16, 150, 150, 26, "Silence below (dBFS)").with_align(Align::Left | Align::Inside);
+    let mut db = HorValueSlider::new(170, 150, 334, 26, None);
+    db.set_range(-70.0, -20.0); db.set_step(1.0, 1);
+    let ign = CheckButton::new(16, 184, 488, 26, "Ignore the picture (audio only: faster, for talking heads and slides)");
+    let mut load = {
+        let (mut secs, mut pad, mut db, ign) = (secs.clone(), pad.clone(), db.clone(), ign.clone());
+        move |i: usize| {
+            let (_, s, p, d, g) = DEAD_PRESETS[i.min(DEAD_PRESETS.len() - 1)];
+            secs.set_value(s); pad.set_value(p); db.set_value(d); ign.set_checked(g);
+        }
+    };
+    preset.set_value(1);
+    load(1);
+    { let mut l = load.clone(); preset.set_callback(move |c| l(c.value().max(0) as usize)); }
+    let mut cancel = btn("Cancel", "", None); cancel.resize(282, 254, 100, 32);
+    let mut ok = btn("Find", "", Some(C_FX)); ok.resize(392, 254, 112, 32);
+    if run_modal(&mut w, &mut [(cancel, 0), (ok, 1)]) != 1 { return None; }
+    Some(dead_cfg(secs.value(), pad.value(), db.value(), ign.is_checked(), fps))
+}
+
 fn start_dead_scan(app: &Shared, ui: &Ui) {
     let (src, edit, gen, fps) = {
         let mut a = app.borrow_mut();
@@ -6542,9 +6600,7 @@ fn start_dead_scan(app: &Shared, ui: &Ui) {
         let Some(p) = &a.proj else { return };
         (p.src.clone(), p.edit.clone(), a.edit_gen, p.src.fps)
     };
-    let Some(v) = dialog::input_default("Find dead air: minimum length in seconds\n(silent on all audible tracks AND no picture change)", "2") else { return };
-    let secs: f64 = match v.trim().parse::<f64>() { Ok(x) if x.is_finite() && (0.3..=3600.0).contains(&x) => x, _ => { alert("Enter a number of seconds between 0.3 and 3600."); return; } };
-    let cfg = DeadCfg { min_frames: (secs * fps as f64).round() as u32, pad_frames: (fps / 5).max(1), ..DeadCfg::default() };
+    let Some(cfg) = dead_dialog(fps) else { return };
     spawn_job(app, ui, "Finding dead air", move |pg, cc| {
         find_dead_air(&src, &edit, cfg, pg, cc).map(|ranges| JobOut::DeadAir { ranges, gen })
     });
@@ -7935,6 +7991,28 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             if f >= q0 && f < q1 { 0 } else { ((i as f32 * 440.0 * std::f32::consts::TAU / AR as f32).sin() * 8000.0) as i16 }
         }).collect();
         d.tracks.push(Track { name: "T".into(), ch: 1, data: Arc::new(tone), gain: 1.0, muted: false });
+        // v1.6.0: presets. The silence lasts n/2 frames (~1.5 s at 30 fps): Tight (0.8 s) finds
+        // it, Long pauses (5 s) doesn't; audio-only mode agrees with the picture-aware scan on
+        // a static screen.
+        {
+            assert!(DEAD_PRESETS.iter().all(|p| p.1 >= 0.3 && p.2 >= 0.0 && (-70.0..=-20.0).contains(&p.3)), "preset out of range");
+            let (_, s, pd, db, g) = DEAD_PRESETS[0];
+            let tight = dead_cfg(s, pd, db, g, fps);
+            let (_, s, pd, db, g) = DEAD_PRESETS[2];
+            let long = dead_cfg(s, pd, db, g, fps);
+            let (_, s, pd, db, g) = DEAD_PRESETS[3];
+            let audio = dead_cfg(s, pd, db, g, fps);
+            assert!(audio.ignore_picture && !tight.ignore_picture);
+            assert!((dead_cfg(2.0, 0.2, -45.0, false, 30).silence_peak - 0.0056).abs() < 2e-4, "-45 dBFS must match the old default");
+            let sc = |c: DeadCfg| find_dead_air(&src, &d, c, &AtomicU32::new(0), &AtomicBool::new(false));
+            if n as f64 / fps as f64 >= 3.0 && !full {
+                let q = (q1 - q0) as f64 / fps as f64;
+                if q > 0.9 { assert_eq!(sc(tight)?.len(), 1, "Tight preset must find the pause"); }
+                assert!(sc(long)?.is_empty(), "Long-pauses preset must not find a {q:.1}s pause");
+                assert_eq!(sc(audio)?.len(), sc(DeadCfg { ignore_picture: false, ..audio })?.len(), "audio-only must agree on a static screen");
+                println!("dead-air presets: Tight finds the {q:.1}s pause, Long pauses ignores it, audio-only agrees");
+            }
+        }
         let cfg = DeadCfg { min_frames: fps / 2, pad_frames: 2, ..DeadCfg::default() };
         let t2 = Instant::now();
         let r = find_dead_air(&src, &d, cfg, &AtomicU32::new(0), &AtomicBool::new(false))?;
