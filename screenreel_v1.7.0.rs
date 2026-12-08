@@ -1,5 +1,5 @@
-//! ScreenReel v1.6.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.6.0.rs
+//! ScreenReel v1.7.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.7.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,9 @@
 //!
 //! Changelog
 //! ---------
+//! 1.7.0  Steadier Auto zoom camera: dead zone + 0.2 s look-ahead + critically damped spring
+//!        (`follow_path`); the pointer is guaranteed to stay in the zoomed view. "+ Marker"
+//!        label is plain ASCII.
 //! 1.6.0  Silence-cut presets: Find dead air opens a preset picker (Tight / Natural / Long
 //!        pauses / Audio-only) with adjustable length, padding, threshold; audio-only mode
 //!        skips the picture test and every JPEG decode.
@@ -109,8 +112,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.6.0";
-const FILE_TAG: &str = "screenreel_v1.6.0";
+const VERSION: &str = "1.7.0";
+const FILE_TAG: &str = "screenreel_v1.7.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -3378,6 +3381,51 @@ impl Default for FxSettings {
 const CAM_POSITIONS: [&str; 4] = ["Bottom right", "Bottom left", "Top right", "Top left"];
 const CAM_SHAPES: [&str; 3] = ["Circle", "Rounded", "Square"];
 
+/// v1.7.0: camera centre (normalised) for each frame of a follow-zoom, given the pointer
+/// position per frame (`None` = hidden) and the zoomed view's half-size `half` (= 0.5/scale).
+/// Dead zone: the camera stays put while the pointer wanders inside the middle 45 % of the
+/// view, and is pushed only when the pointer leaves it. The pushed target is looked at 0.2 s
+/// ahead and eased with a critically damped spring (no overshoot). Finally the centre is
+/// clamped so the pointer always stays at least 15 % of the half-view inside the picture.
+/// Hidden pointer: the last known position is held; never visible: `init` is held.
+fn follow_path(cur: &[Option<(f32, f32)>], half: f32, fps: f32, init: (f32, f32)) -> Vec<(f32, f32)> {
+    let n = cur.len();
+    if n == 0 { return vec![]; }
+    let fps = fps.max(1.0);
+    // 1. hold-fill (leading gap takes the first known position)
+    let first = cur.iter().flatten().next().copied();
+    let Some(first) = first else { return vec![init; n] };
+    let mut p = Vec::with_capacity(n);
+    let mut last = first;
+    for c in cur { if let Some(v) = c { last = *v; } p.push(last); }
+    // 2. dead-zone target
+    let dz = 0.45 * half;
+    let mut t = Vec::with_capacity(n);
+    let mut tg = first;
+    for &(x, y) in &p {
+        if x - tg.0 > dz { tg.0 = x - dz } else if tg.0 - x > dz { tg.0 = x + dz }
+        if y - tg.1 > dz { tg.1 = y - dz } else if tg.1 - y > dz { tg.1 = y + dz }
+        t.push(tg);
+    }
+    // 3. 0.2 s look-ahead + critically damped spring (w = 7 rad/s, ~0.4 s to settle)
+    let la = (0.2 * fps) as usize;
+    let (w, dt) = (7.0f32, 1.0 / fps);
+    let (mut c, mut v) = (t[0], (0.0f32, 0.0f32));
+    let mut out = Vec::with_capacity(n);
+    for f in 0..n {
+        let g = t[(f + la).min(n - 1)];
+        v.0 += (w * w * (g.0 - c.0) - 2.0 * w * v.0) * dt;
+        v.1 += (w * w * (g.1 - c.1) - 2.0 * w * v.1) * dt;
+        c.0 += v.0 * dt; c.1 += v.1 * dt;
+        // 4. the pointer stays in view, whatever the spring did
+        let m = 0.85 * half;
+        c.0 = c.0.clamp(p[f].0 - m, p[f].0 + m);
+        c.1 = c.1.clamp(p[f].1 - m, p[f].1 + m);
+        out.push(c);
+    }
+    out
+}
+
 impl FxSettings {
     fn to_line(self) -> String {
         format!("fx={} {} {} {} {} {} {} {}\n", self.cursor_hl as u8, self.click_rings as u8, self.cam_show as u8, self.cam_pos,
@@ -3503,15 +3551,11 @@ impl RenderCtx {
         let mut z = vec![[1.0f32, 0.5, 0.5]; n];
         let fps = self.src.fps as f32;
         let (sw, sh) = (self.src.w.max(1) as f32, self.src.h.max(1) as f32);
-        // prefix sums of visible cursor positions for the follow window average
-        let mut px = vec![(0f64, 0f64, 0u32); n + 1];
-        for f in 0..n {
+        // v1.7.0: cursor positions (0..1) per output frame; None while the pointer is hidden
+        let cur: Vec<Option<(f32, f32)>> = (0..n).map(|f| {
             let e = self.ev_at(f as u32);
-            let v = e.f & EV_VIS != 0;
-            let p = px[f];
-            px[f + 1] = if v { (p.0 + e.x as f64 / sw as f64, p.1 + e.y as f64 / sh as f64, p.2 + 1) } else { p };
-        }
-        let win = (0.6 * fps) as usize;
+            (e.f & EV_VIS != 0).then(|| ((e.x as f32 / sw).clamp(0.0, 1.0), (e.y as f32 / sh).clamp(0.0, 1.0)))
+        }).collect();
         for o in zs {
             let OvKind::Zoom { scale, follow } = o.kind else { continue };
             let (s, e) = (o.start as usize, (o.end as usize).min(n));
@@ -3519,17 +3563,13 @@ impl RenderCtx {
             let ramp = ((0.5 * fps) as usize).min((e - s) / 2).max(1) as f32;
             let (bx0, by0, bx1, by1) = o.bounds();
             let (rcx, rcy) = ((bx0 + bx1) / 2.0, (by0 + by1) / 2.0);
-            let mut last = (rcx, rcy);
+            // v1.7.0: dead-zone + eased follow path for this zoom (replaces the v1.4 +-0.6 s
+            // box average, which lagged, and let a fast pointer leave the zoomed view)
+            let path = if follow { follow_path(&cur[s..e], 0.5 / scale, fps, (rcx, rcy)) } else { vec![] };
             for (f, zf) in z.iter_mut().enumerate().take(e).skip(s) {
                 let t = smoothstep(((f - s + 1) as f32 / ramp).min((e - f) as f32 / ramp));
                 let (mut cx, mut cy) = (rcx, rcy);
-                if follow {
-                    let (a, b) = (f.saturating_sub(win), (f + win + 1).min(n));
-                    let (sx, sy, c) = (px[b].0 - px[a].0, px[b].1 - px[a].1, px[b].2 - px[a].2);
-                    // cursor not visible in the window: hold the last known centre
-                    if c > 0 { last = ((sx / c as f64) as f32, (sy / c as f64) as f32); }
-                    (cx, cy) = last;
-                }
+                if follow { (cx, cy) = path[f - s]; }
                 let sc = 1.0 + (scale - 1.0) * t;
                 if sc > zf[0] {
                     let half = 0.5 / sc;
@@ -4149,7 +4189,7 @@ struct DeadCfg { min_frames: u32, pad_frames: u32, /** full-scale 0..1 */ silenc
 /// v1.6.0: silence-cut presets: (name, minimum seconds, padding seconds, threshold dBFS, ignore picture)
 const DEAD_PRESETS: [(&str, f64, f64, f64, bool); 4] = [
     ("Tight: cut pauses over 0.8 s, 0.1 s kept each side", 0.8, 0.10, -45.0, false),
-    ("Natural: pauses over 2 s, 0.2 s kept (the v1.5 default)", 2.0, 0.20, -45.0, false),
+    ("Natural: pauses over 2 s, 0.2 s kept (default)", 2.0, 0.20, -45.0, false),
     ("Long pauses only: over 5 s, 0.3 s kept", 5.0, 0.30, -45.0, false),
     ("Audio-only pauses: over 1 s, picture ignored", 1.0, 0.15, -45.0, true),
 ];
@@ -7004,7 +7044,7 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     divider(&mut r);
     let narr = btn("● Narrate", "Re-record narration over the selection (or from the playhead)", Some(C_REC));
     let fitz = btn("⇔ Fit", "Zoom the timeline to show everything", None);
-    let marker = btn("⚑ Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
+    let marker = btn("+ Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
     r.fixed(&play, 84); r.fixed(&time, 156); r.fixed(&meter, 132); r.fixed(&cut, 50); r.fixed(&ifreeze, 104);
     r.fixed(&fsecs, 54); r.fixed(&freeze_sel, 92); r.fixed(&undo, 56); r.fixed(&redo, 56); r.fixed(&narr, 96); r.fixed(&fitz, 60); r.fixed(&marker, 84);
     end_row(&mut col, r);
@@ -8026,6 +8066,41 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             assert_eq!(d.total(), tot - (r[0].1 - r[0].0));
             assert_eq!(d.tracks[0].frames(), d.total() as usize * spf);
         }
+    }
+    // --- v1.7.0: follow-cam. Random pointer walk: always in view, steady inside the dead
+    // zone, follows a real move, holds across hidden frames, deterministic.
+    {
+        let (fps, half) = (30.0f32, 0.5 / 2.0);
+        let mut seed = 0x2545F491u32;
+        let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; (seed >> 8) as f32 / (1u32 << 24) as f32 };
+        let mut pos = (0.5f32, 0.5f32);
+        let cur: Vec<Option<(f32, f32)>> = (0..900).map(|i| {
+            if i % 97 < 5 { return None; } // hidden pointer stretches
+            let jump = i % 150 == 0;
+            pos.0 = if jump { rnd() } else { (pos.0 + (rnd() - 0.5) * 0.04).clamp(0.0, 1.0) };
+            pos.1 = if jump { rnd() } else { (pos.1 + (rnd() - 0.5) * 0.04).clamp(0.0, 1.0) };
+            Some(pos)
+        }).collect();
+        let path = follow_path(&cur, half, fps, (0.5, 0.5));
+        assert_eq!(path.len(), cur.len());
+        assert_eq!(path, follow_path(&cur, half, fps, (0.5, 0.5)), "follow path must be deterministic");
+        let mut last = cur.iter().flatten().next().copied().ok_or("no pointer")?; // leading hidden frames hold the first position
+        for (i, (c, p)) in path.iter().zip(&cur).enumerate() {
+            if let Some(v) = p { last = *v; }
+            let cc = (c.0.clamp(half, 1.0 - half), c.1.clamp(half, 1.0 - half)); // what build_zoom applies
+            assert!((last.0 - cc.0).abs() <= half && (last.1 - cc.1).abs() <= half, "pointer left the zoomed view at frame {i}: cursor {last:?} centre {cc:?}");
+        }
+        // jitter inside the dead zone: the camera must not move at all
+        let still: Vec<Option<(f32, f32)>> = (0..120).map(|i| Some((0.5 + 0.03 * ((i as f32) * 0.7).sin(), 0.5 + 0.03 * ((i as f32) * 1.3).cos()))).collect();
+        let sp = follow_path(&still, half, fps, (0.5, 0.5));
+        assert!(sp.iter().all(|c| (c.0 - sp[0].0).abs() < 1e-4 && (c.1 - sp[0].1).abs() < 1e-4), "camera moved inside the dead zone");
+        // a real move to the right: the camera ends up following (within the dead zone of it)
+        let mv: Vec<Option<(f32, f32)>> = (0..150).map(|i| Some((0.3 + 0.4 * (i as f32 / 100.0).min(1.0), 0.5))).collect();
+        let mp = follow_path(&mv, half, fps, (0.5, 0.5));
+        assert!(mp.last().unwrap().0 > 0.5, "camera should have followed the pointer right: {:?}", mp.last());
+        // never-visible pointer holds the initial centre
+        assert_eq!(follow_path(&[None, None, None], half, fps, (0.4, 0.6)), vec![(0.4, 0.6); 3]);
+        println!("follow-cam: pointer always in view over {} frames, still inside the dead zone, follows real moves", cur.len());
     }
     // --- v1.5.0: markers ride along with ripple edits; one chapter per frame; text list
     {

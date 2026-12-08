@@ -1,12 +1,12 @@
-# ScreenReel v1.6.0 — User & Developer Guide
+# ScreenReel v1.7.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.6.0.rs` (single file, about 8,200 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.6.0.sh` |
-| CI | `.github/workflows/screenreel_v1.6.0.yml` |
+| Source | `screenreel_v1.7.0.rs` (single file, about 8,250 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.7.0.sh` |
+| CI | `.github/workflows/screenreel_v1.7.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -22,7 +22,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Visual timeline | Ruler, video lane (blue = recorded, orange = FREEZE, green = sped up, labelled "2×" etc.) and one waveform lane per audio track. Includes selection, playhead, zoom and scroll. Dead-air candidates show in red. |
 | Cut | Ripple-deletes the selection from the video and from every audio track. |
 | Insert freeze | Holds the frame under the playhead for N seconds. Tracks get matching silence, which you can narrate over. |
-| Chapter markers (v1.5.0) | **M** (or the ⚑ Marker button) adds a chapter at the playhead; **M** again on the same spot removes it; **Shift+M** renames it. Markers show as gold flags in the ruler, move with cuts, freezes and speed-ups, are saved in the project and are exported as chapters (see Export). |
+| Chapter markers (v1.5.0) | **M** (or the + Marker button) adds a chapter at the playhead; **M** again on the same spot removes it; **Shift+M** renames it. Markers show as gold flags in the ruler, move with cuts, freezes and speed-ups, are saved in the project and are exported as chapters (see Export). |
 | Freeze selection | Holds the first frame of the selection across the whole range. Audio keeps playing. |
 | Opto compressor | Warm, CL 1B-style optical compressor for the mic (or any track). It has presets, a live transfer curve and A/B audition on the video before you apply. |
 | Normalize levels | Brings every track to the same loudness (ITU-R BS.1770 LUFS, e.g. −16 LUFS for voice). A look-ahead limiter keeps peaks under −1 dBFS. |
@@ -57,7 +57,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.6.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.6.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.7.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.7.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -110,7 +110,7 @@ All controls sit in one dock under the video preview. The preview takes the rest
 | **RECORD** | ● Record Screen, ● Record Region, fps, quality, Half-res, Cursor, Webcam |
 | **AUDIO IN** | mic, System audio, Live voice FX |
 | **PROJECT · EXPORT** | New, Open…, Save, then MKV · instant, MOV · lossless, MP4 · H.264, WAV · audio mix |
-| **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit, ⚑ Marker |
+| **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit, + Marker |
 | **TRACK** | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove, **Opto compressor…**, **Voice FX…** |
 | **TOOLS** | **Normalize levels…**, **Auto-duck…**, Speed (picker, Mute audio, » Speed up sel.), Find dead air…, Remove dead air, Compact… |
 | **ANNOTATE** | tools (Select, Text, Arrow, Blur, Pixelate, Step, Zoom), colour, Delete, Edit text…, Time = selection, **Auto zoom**, **Effects…** |
@@ -187,7 +187,7 @@ While recording, ScreenReel stores per frame where the pointer is, whether a mou
 
 - **Click rings:** blue for left clicks, orange for right clicks, expanding for half a second.
 - **Cursor highlight:** a soft yellow spotlight around the pointer.
-- **Auto zoom:** creates zoom annotations around clusters of clicks and typing, following the pointer smoothly. Each one is an ordinary annotation, so you can delete, retime or resize it.
+- **Auto zoom:** creates zoom annotations around clusters of clicks and typing, following the pointer with a steady camera (v1.7.0): it stays put while the pointer moves around inside the middle of the zoomed view, glides after it when it gets near the edge, and the pointer never leaves the frame. Each one is an ordinary annotation, so you can delete, retime or resize it.
 
 Turn rings and the highlight on or off under **Effects…**. Clicks are sampled at 125 Hz, which catches every normal click (people hold a button for 60–150 ms); clicks generated by software in under 8 ms can be missed.
 
@@ -666,13 +666,19 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 
 ## 9. Changelog
 
+**1.7.0** (2026-12-08), steadier Auto zoom camera:
+- Improved: the zoom camera now uses a **dead zone** (it doesn't move while the pointer stays within the middle 45 % of the view), looks 0.2 s ahead and eases with a critically damped spring (no overshoot), and **the pointer is guaranteed to stay inside the zoomed frame**. The v1.4 camera averaged the pointer over ±0.6 s: it lagged, drifted on small movements, and a fast pointer could leave the view
+- Hidden pointer: the camera holds its last position; never visible: it holds the zoom's own centre
+- Marker button label is plain text ("+ Marker") because the flag symbol is missing from some fonts; the Find dead air preset names are shorter
+- `--selftest` adds a 900-frame random-pointer test (pointer always in view, camera still inside the dead zone, follows a real move, deterministic, holds across hidden frames)
+
 **1.6.0** (2026-12-08), silence-cut presets:
 - New: **Find dead air…** opens a preset picker (Tight, Natural, Long pauses only, Audio-only pauses) with the shortest pause, the padding kept on each side, the silence threshold and an "ignore the picture" switch all adjustable. Natural reproduces the v1.5 behaviour
 - New: **audio-only scan**, which skips every JPEG decode
 - `--selftest` checks the preset table, the dB-to-peak conversion (−45 dBFS equals the old default), that Tight finds a 1.5 s pause which Long pauses ignores, and that audio-only agrees with the picture-aware scan on a static screen
 
 **1.5.0** (2026-12-08), chapter markers:
-- New: **chapter markers.** `M` / ⚑ Marker adds or removes one at the playhead, `Shift+M` renames it. They are drawn in the ruler, follow ripple edits (cut, freeze, speed-up), are part of undo and the project file, and need no new dependency
+- New: **chapter markers.** `M` / + Marker adds or removes one at the playhead, `Shift+M` renames it. They are drawn in the ruler, follow ripple edits (cut, freeze, speed-up), are part of undo and the project file, and need no new dependency
 - New: **chapters on export.** MKV chapters, MOV and MP4 chapters through ffmpeg, and a YouTube-style `.chapters.txt` beside every video export
 - CI: the headless `--selftest` now also runs on the Windows runner (GDI capture, input poller, edit, MKV export) and gates the build
 - `--selftest` adds checks for marker save/load, remapping and duplicate handling, the text list, and reading the chapters back from MKV and MOV with ffprobe
