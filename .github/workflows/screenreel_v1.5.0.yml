@@ -59,6 +59,16 @@ jobs:
         shell: bash
         run: |
           ./target/release/screenreel.exe --version
+      - name: Self-test (Windows: GDI capture, input poller, edit, MKV export)
+        shell: bash
+        continue-on-error: true   # first runs: report only; promote to a gate once it is green
+        run: |
+          mkdir -p "$RUNNER_TEMP/st"
+          timeout 300 ./target/release/screenreel.exe --selftest "$RUNNER_TEMP/st" 3 2>&1 | tail -40
+          test "${PIPESTATUS[0]}" = 0
+      - name: Package
+        shell: bash
+        run: |
           mkdir -p dist && cp target/release/screenreel.exe dist/screenreel_v1.5.0-windows-x86_64.exe
       - uses: actions/upload-artifact@v5
         with: { name: screenreel_v1.5.0-windows-x86_64, path: dist/screenreel_v1.5.0-windows-x86_64.exe }
