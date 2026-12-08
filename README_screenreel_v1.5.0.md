@@ -660,6 +660,7 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 **1.5.0** (2026-12-08), chapter markers:
 - New: **chapter markers.** `M` / ⚑ Marker adds or removes one at the playhead, `Shift+M` renames it. They are drawn in the ruler, follow ripple edits (cut, freeze, speed-up), are part of undo and the project file, and need no new dependency
 - New: **chapters on export.** MKV chapters, MOV and MP4 chapters through ffmpeg, and a YouTube-style `.chapters.txt` beside every video export
+- CI: the headless `--selftest` now also runs on the Windows runner (GDI capture, input poller, edit, MKV export) and gates the build
 - `--selftest` adds checks for marker save/load, remapping and duplicate handling, the text list, and reading the chapters back from MKV and MOV with ffprobe
 
 **1.4.2** (2026-12-07), an efficiency release (no new features):
