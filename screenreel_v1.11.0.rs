@@ -1,5 +1,5 @@
-//! ScreenReel v1.10.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.10.0.rs
+//! ScreenReel v1.11.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.11.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,10 @@
 //!
 //! Changelog
 //! ---------
+//! 1.11.0 Animated WebP export (same range, width and fps options as GIF): full 24-bit colour,
+//!        alpha-free, typically 3-10x smaller than the GIF at the same size, so the length limit
+//!        is 120 s. Dialog gains Format and WebP quality; the button is now "GIF / WebP".
+//!        `ffmpeg_gif` -> `ffmpeg_anim`; the encoder is probed first (`ffmpeg_has_encoder`).
 //! 1.10.0 Black out: a solid, irreversible redaction box next to Blur and Pixelate (toolbar
 //!        order: Blur, Pixelate, Black out). With any of the three tools a plain click (no drag)
 //!        covers the whole screen. `ov=K` project lines; zoom tool is now tool 7 (TOOL_ZOOM).
@@ -123,8 +127,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.10.0";
-const FILE_TAG: &str = "screenreel_v1.10.0";
+const VERSION: &str = "1.11.0";
+const FILE_TAG: &str = "screenreel_v1.11.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -4875,24 +4879,43 @@ fn ffmpeg_exec(exe: &Path, inputs: &[&Path], pre: &[&str], post: &[&str], output
 
 /// v1.8.0: GIF options. `width` is a cap (never upscales), `fps` is the GIF frame rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct GifCfg { width: u32, fps: u32 }
+struct GifCfg { width: u32, fps: u32, webp: bool, quality: u32 }
 const GIF_WIDTHS: [u32; 4] = [480, 640, 800, 1024];
 const GIF_FPS: [u32; 3] = [10, 15, 20];
 /// Longest GIF we will make: beyond this the files reach hundreds of MB and browsers choke.
 const GIF_MAX_SECS: u32 = 60;
+/// v1.11.0: animated WebP is far smaller than GIF, so it may run longer.
+const WEBP_MAX_SECS: u32 = 120;
+const WEBP_QUALITY: [u32; 3] = [60, 75, 90];
+impl GifCfg {
+    fn ext(&self) -> &'static str { if self.webp { "webp" } else { "gif" } }
+    fn max_secs(&self) -> u32 { if self.webp { WEBP_MAX_SECS } else { GIF_MAX_SECS } }
+}
 
-/// Filter chain shared by both passes (so the palette matches the frames it colours).
+/// v1.11.0: is `name` listed by `ffmpeg -encoders`? (some minimal builds lack libwebp)
+fn ffmpeg_has_encoder(exe: &Path, name: &str) -> bool {
+    ffmpeg_cmd(exe).args(["-hide_banner", "-encoders"]).stdin(std::process::Stdio::null()).output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == name)).unwrap_or(false)
+}
+
+/// Filter chain shared by both GIF passes (so the palette matches the frames it colours).
 fn gif_chain(cfg: GifCfg) -> String {
     // `\,` escapes the comma inside min() so the filtergraph parser keeps it in the expression
     format!("fps={},scale=min({}\\,iw):-2:flags=lanczos", cfg.fps.clamp(1, 50), cfg.width.clamp(64, 4096))
 }
 
-/// Two-pass GIF: pass 1 builds one optimal palette for the whole clip, pass 2 dithers every
+/// Animated GIF (two passes) or animated WebP (one pass). GIF: pass 1 builds one optimal palette for the whole clip, pass 2 dithers every
 /// frame against it. A single-graph `split`+`palettegen` would hold the entire clip in memory,
 /// so the clip is read twice instead (MJPEG decodes quickly).
 #[allow(clippy::too_many_arguments)]
-fn ffmpeg_gif(exe: &Path, input: &Path, output: &Path, cfg: GifCfg, dur_us: u64,
-              progress: &AtomicU32, cancel: &AtomicBool, span: (u32, u32)) -> Res<()> {
+fn ffmpeg_anim(exe: &Path, input: &Path, output: &Path, cfg: GifCfg, dur_us: u64,
+               progress: &AtomicU32, cancel: &AtomicBool, span: (u32, u32)) -> Res<()> {
+    if cfg.webp {
+        // lossy VP8, 24-bit colour, loops forever; the encoder reads frames as they come
+        let q = cfg.quality.clamp(10, 100).to_string();
+        return ffmpeg_exec(exe, &[input], &[], &["-an", "-vf", &gif_chain(cfg), "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", &q,
+                           "-compression_level", "4", "-loop", "0", "-f", "webp"], output, dur_us, progress, cancel, span);
+    }
     let pal = output.with_extension("srpal.png");
     let mid = span.0 + (span.1 - span.0) / 3; // palette pass is the cheaper third
     let chain = gif_chain(cfg);
@@ -6901,23 +6924,36 @@ fn start_dead_scan(app: &Shared, ui: &Ui) {
     });
 }
 
-/// v1.8.0: GIF options (size cap + frame rate) with a live length/size hint.
-fn gif_dialog(secs: f64) -> Option<GifCfg> {
-    let mut w = Window::default().with_size(440, 220).with_label("Export GIF");
-    dlg_title(440, "Export GIF");
-    dlg_info(38, 440, 36, &format!("{secs:.1} s of video, silent, looping. Smaller width and lower fps give much smaller files."));
-    Frame::new(16, 86, 124, 26, "Max width (px)").with_align(Align::Left | Align::Inside);
-    let mut wc = Choice::new(140, 86, 284, 26, None);
+/// v1.8.0/v1.11.0: animation options (format, size cap, frame rate, WebP quality).
+fn gif_dialog(secs: f64, webp_ok: bool) -> Option<GifCfg> {
+    let mut w = Window::default().with_size(440, 290).with_label("Export animated image");
+    dlg_title(440, "Export animated image");
+    dlg_info(38, 440, 36, &format!("{secs:.1} s of video, silent, looping. GIF works everywhere; WebP is far smaller and has full colour (browsers, chat apps, docs)."));
+    Frame::new(16, 88, 124, 26, "Format").with_align(Align::Left | Align::Inside);
+    let mut fm = Choice::new(140, 88, 284, 26, None);
+    fm.add_choice("GIF (works everywhere)");
+    fm.add_choice(if webp_ok { "WebP (smaller, full colour)" } else { "WebP (not in this ffmpeg)" });
+    fm.set_color(rgb(C_PANEL)); fm.set_value(0);
+    if !webp_ok { fm.set_value(0); }
+    Frame::new(16, 122, 124, 26, "Max width (px)").with_align(Align::Left | Align::Inside);
+    let mut wc = Choice::new(140, 122, 284, 26, None);
     for v in GIF_WIDTHS { wc.add_choice(&format!("{v}")); }
     wc.set_color(rgb(C_PANEL)); wc.set_value(1);
-    Frame::new(16, 120, 124, 26, "Frame rate").with_align(Align::Left | Align::Inside);
-    let mut fc = Choice::new(140, 120, 284, 26, None);
+    Frame::new(16, 156, 124, 26, "Frame rate").with_align(Align::Left | Align::Inside);
+    let mut fc = Choice::new(140, 156, 284, 26, None);
     for v in GIF_FPS { fc.add_choice(&format!("{v}")); }
     fc.set_color(rgb(C_PANEL)); fc.set_value(1);
-    let mut cancel = btn("Cancel", "", None); cancel.resize(202, 170, 100, 32);
-    let mut ok = btn("Export", "", Some(C_FX)); ok.resize(312, 170, 112, 32);
+    Frame::new(16, 190, 124, 26, "WebP quality").with_align(Align::Left | Align::Inside);
+    let mut qc = Choice::new(140, 190, 284, 26, None);
+    for (v, n) in WEBP_QUALITY.iter().zip(["Smaller file", "Balanced", "Best"]) { qc.add_choice(&format!("{n} ({v})")); }
+    qc.set_color(rgb(C_PANEL)); qc.set_value(1);
+    let mut cancel = btn("Cancel", "", None); cancel.resize(202, 240, 100, 32);
+    let mut ok = btn("Export", "", Some(C_FX)); ok.resize(312, 240, 112, 32);
     if run_modal(&mut w, &mut [(cancel, 0), (ok, 1)]) != 1 { return None; }
-    Some(GifCfg { width: GIF_WIDTHS[wc.value().max(0) as usize % GIF_WIDTHS.len()], fps: GIF_FPS[fc.value().max(0) as usize % GIF_FPS.len()] })
+    Some(GifCfg {
+        width: GIF_WIDTHS[wc.value().max(0) as usize % GIF_WIDTHS.len()], fps: GIF_FPS[fc.value().max(0) as usize % GIF_FPS.len()],
+        webp: fm.value() == 1, quality: WEBP_QUALITY[qc.value().max(0) as usize % WEBP_QUALITY.len()],
+    })
 }
 
 /// v1.8.0: export the timeline selection (or the whole timeline when nothing is selected) as
@@ -6935,21 +6971,31 @@ fn start_gif_export(app: &Shared, ui: &Ui) {
     if b0 <= a0 { return; }
     let fps = src.fps.max(1);
     let secs = (b0 - a0) as f64 / fps as f64;
-    if secs > GIF_MAX_SECS as f64 {
-        alert(&format!("That is {secs:.0} s. GIFs are limited to {GIF_MAX_SECS} s (they get huge).\nDrag a shorter range on the timeline first, or export MP4."));
+    if secs > WEBP_MAX_SECS as f64 {
+        alert(&format!("That is {secs:.0} s. Animated images are limited to {GIF_MAX_SECS} s (GIF) or {WEBP_MAX_SECS} s (WebP), because they get huge.\nDrag a shorter range on the timeline first, or export MP4."));
         return;
     }
     let Some(ff) = ensure_ffmpeg(app) else { refresh(app, ui); return };
-    let Some(cfg) = gif_dialog(secs) else { return };
-    let Some(path) = choose_file("Export GIF", "GIF image\t*.gif", Some(&format!("{base}.gif"))) else { return };
-    let path = with_ext(path, "gif");
+    let webp_ok = ffmpeg_has_encoder(&ff, "libwebp_anim");
+    let Some(cfg) = gif_dialog(secs, webp_ok) else { return };
+    if cfg.webp && !webp_ok {
+        alert("This ffmpeg build has no WebP encoder (libwebp_anim). Pick GIF, or install a full ffmpeg build.");
+        return;
+    }
+    if secs > cfg.max_secs() as f64 {
+        alert(&format!("That is {secs:.0} s. GIFs are limited to {GIF_MAX_SECS} s (they get huge).\nDrag a shorter range on the timeline first, choose WebP (up to {WEBP_MAX_SECS} s), or export MP4."));
+        return;
+    }
+    let (ext, filt) = (cfg.ext(), if cfg.webp { "WebP image\t*.webp" } else { "GIF image\t*.gif" });
+    let Some(path) = choose_file("Export animated image", filt, Some(&format!("{base}.{ext}"))) else { return };
+    let path = with_ext(path, ext);
     let sub = gif_edit(&edit, a0, b0, src.spf());
     let dur_us = sub.total() as u64 * 1_000_000 / fps as u64;
-    spawn_job(app, ui, "Exporting GIF", move |pg, cc| {
+    spawn_job(app, ui, if cfg.webp { "Exporting WebP" } else { "Exporting GIF" }, move |pg, cc| {
         let t0 = Instant::now();
         let tmp = path.with_extension("srtmp.mkv");
         let r = export_mkv(&tmp, &src, &sub, pg, cc, (0, 400))
-            .and_then(|_| ffmpeg_gif(&ff, &tmp, &path, cfg, dur_us, pg, cc, (400, 1000)));
+            .and_then(|_| ffmpeg_anim(&ff, &tmp, &path, cfg, dur_us, pg, cc, (400, 1000)));
         let _ = std::fs::remove_file(&tmp);
         r?;
         let kb = std::fs::metadata(&path).map(|m| m.len() / 1024).unwrap_or(0);
@@ -7328,7 +7374,7 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     let exp_mkv = btn("MKV · instant", "Matroska, no re-encode: exports at disk speed, zero quality loss", Some(C_ACCENT));
     let exp_mov = btn("MOV · lossless", "QuickTime via ffmpeg -c copy (no re-encode). Needs ffmpeg.", Some(C_ACCENT));
     let exp_mp4 = btn("MP4 · H.264", "H.264 + AAC for upload sites (re-encodes). Needs ffmpeg.", Some(C_ACCENT));
-    let exp_gif = btn("GIF · selection", "Animated GIF of the selected range (or the whole timeline if nothing is selected). Max 60 s. Needs ffmpeg.", Some(C_ACCENT));
+    let exp_gif = btn("GIF / WebP", "Animated GIF or WebP of the selected range (or the whole timeline if nothing is selected). Max 60 s (GIF) or 120 s (WebP). Needs ffmpeg.", Some(C_ACCENT));
     let exp_wav = btn("WAV · audio mix", "The stereo mix of all unmuted tracks", Some(C_ACCENT));
     r.fixed(&new, 70); r.fixed(&open, 80); r.fixed(&save, 70);
     r.fixed(&exp_mkv, 120); r.fixed(&exp_mov, 124); r.fixed(&exp_mp4, 116); r.fixed(&exp_gif, 116); r.fixed(&exp_wav, 130);
@@ -8610,9 +8656,9 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             let (gmkv, gif) = (out.join("selftest_gif.srtmp.mkv"), out.join("selftest.gif"));
             export_mkv(&gmkv, &src, &sub, &AtomicU32::new(0), &AtomicBool::new(false), (0, 1000))?;
             let gdur = sub.total() as u64 * 1_000_000 / fps as u64;
-            let cfg = GifCfg { width: 320, fps: 10 };
+            let cfg = GifCfg { width: 320, fps: 10, webp: false, quality: 75 };
             let gpg = AtomicU32::new(0);
-            ffmpeg_gif(&ff, &gmkv, &gif, cfg, gdur, &gpg, &AtomicBool::new(false), (400, 1000))?;
+            ffmpeg_anim(&ff, &gmkv, &gif, cfg, gdur, &gpg, &AtomicBool::new(false), (400, 1000))?;
             let head = std::fs::read(&gif).map_err(es)?;
             assert!(head.len() > 200 && &head[..6] == b"GIF89a", "GIF output is not a GIF");
             let gw = u16::from_le_bytes([head[6], head[7]]) as u32;
@@ -8622,10 +8668,29 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             // a cancelled or failed GIF never touches an existing file of that name
             let keep = out.join("selftest_keep.gif");
             std::fs::write(&keep, b"previous good gif").map_err(es)?;
-            assert!(ffmpeg_gif(&ff, &gmkv, &keep, cfg, gdur, &gpg, &AtomicBool::new(true), (0, 1000)).is_err());
-            assert!(ffmpeg_gif(&ff, &out.join("no_such.mkv"), &keep, cfg, gdur, &gpg, &AtomicBool::new(false), (0, 1000)).is_err());
+            assert!(ffmpeg_anim(&ff, &gmkv, &keep, cfg, gdur, &gpg, &AtomicBool::new(true), (0, 1000)).is_err());
+            assert!(ffmpeg_anim(&ff, &out.join("no_such.mkv"), &keep, cfg, gdur, &gpg, &AtomicBool::new(false), (0, 1000)).is_err());
             assert_eq!(std::fs::read(&keep).map_err(es)?, b"previous good gif", "failed GIF destroyed the existing file");
             assert!(!keep.with_extension("srpal.png").exists(), "palette temp left behind after failure");
+            // v1.11.0: animated WebP from the same clip (when this ffmpeg has libwebp)
+            if ffmpeg_has_encoder(&ff, "libwebp_anim") {
+                let wp = out.join("selftest.webp");
+                let wcfg = GifCfg { width: 320, fps: 10, webp: true, quality: 75 };
+                let wpg = AtomicU32::new(0);
+                ffmpeg_anim(&ff, &gmkv, &wp, wcfg, gdur, &wpg, &AtomicBool::new(false), (0, 1000))?;
+                let wb = std::fs::read(&wp).map_err(es)?;
+                assert!(wb.len() > 100 && &wb[..4] == b"RIFF" && &wb[8..12] == b"WEBP", "WebP output is not a WebP");
+                let has = |tag: &[u8]| wb.windows(4).any(|w| w == tag);
+                assert!(has(b"ANIM") && has(b"ANMF"), "WebP must be animated (ANIM + ANMF chunks)");
+                let cw = if &wb[12..16] == b"VP8X" { 1 + (wb[24] as u32 | (wb[25] as u32) << 8 | (wb[26] as u32) << 16) } else { 0 };
+                assert!(cw > 0 && cw <= 320, "WebP canvas width must respect the cap: {cw}");
+                assert_eq!(wpg.load(Relaxed), 1000, "WebP progress must finish at the span end");
+                let keepw = out.join("selftest_keep.webp");
+                std::fs::write(&keepw, b"previous good webp").map_err(es)?;
+                assert!(ffmpeg_anim(&ff, &gmkv, &keepw, wcfg, gdur, &wpg, &AtomicBool::new(true), (0, 1000)).is_err());
+                assert_eq!(std::fs::read(&keepw).map_err(es)?, b"previous good webp", "failed WebP destroyed the existing file");
+                println!("webp: animated, {} bytes vs gif {} bytes, width {cw}", wb.len(), head.len());
+            }
             let _ = std::fs::remove_file(&gmkv);
         }
         let mp4 = out.join("selftest_cancel.mp4");

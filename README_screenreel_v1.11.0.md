@@ -1,12 +1,12 @@
-# ScreenReel v1.10.0 — User & Developer Guide
+# ScreenReel v1.11.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.10.0.rs` (single file, about 8,750 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.10.0.sh` |
-| CI | `.github/workflows/screenreel_v1.10.0.yml` |
+| Source | `screenreel_v1.11.0.rs` (single file, about 8,820 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.11.0.sh` |
+| CI | `.github/workflows/screenreel_v1.11.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -38,7 +38,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Narration re-record | Plays the video and records the mic over the selection (or from the playhead to the end), replacing that part of the track. |
 | Audio tracks | Add, swap, remove, mute, set gain (0–200 %) and nudge by ±1 frame. Imports WAV, MP3, FLAC, OGG, M4A/AAC and the audio from MP4, MKV or MOV files. |
 | Shortcut captions (v1.9.0) | Tick **RECORD › Shortcuts** before recording to show keyboard shortcuts (for example `Ctrl+Shift+S`) as a caption badge at the bottom of the picture for 1.5 s. Only Ctrl / Alt / Win combinations are recorded (see Privacy below). **ANNOTATE › Effects…** hides or deletes them. |
-| Export | **MKV**: instant, no video re-encode. **MOV**: lossless remux through ffmpeg. **MP4**: H.264 re-encode through ffmpeg, on the GPU when available. **GIF** (v1.8.0): the selected range as an animated GIF through ffmpeg. **WAV**: the audio mix. |
+| Export | **MKV**: instant, no video re-encode. **MOV**: lossless remux through ffmpeg. **MP4**: H.264 re-encode through ffmpeg, on the GPU when available. **GIF / WebP** (v1.8.0, WebP v1.11.0): the selected range as an animated GIF or animated WebP through ffmpeg. **WAV**: the audio mix. |
 | Projects | **New**, **Open…** and **Save**. Saved as a folder you can reopen. Undo/redo keeps up to 64 steps (fewer on very long tracks; see §8). |
 
 ### Why edits and exports never re-encode the video
@@ -58,7 +58,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.10.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.10.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.11.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.11.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -110,7 +110,7 @@ All controls sit in one dock under the video preview. The preview takes the rest
 |---|---|
 | **RECORD** | ● Record Screen, ● Record Region, fps, quality, Half-res, Cursor, Webcam |
 | **AUDIO IN** | mic, System audio, Live voice FX |
-| **PROJECT · EXPORT** | New, Open…, Save, then MKV · instant, MOV · lossless, MP4 · H.264, GIF · selection, WAV · audio mix |
+| **PROJECT · EXPORT** | New, Open…, Save, then MKV · instant, MOV · lossless, MP4 · H.264, GIF / WebP, WAV · audio mix |
 | **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit, + Marker |
 | **TRACK** | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove, **Opto compressor…**, **Voice FX…** |
 | **TOOLS** | **Normalize levels…**, **Auto-duck…**, Speed (picker, Mute audio, » Speed up sel.), Find dead air…, Remove dead air, Compact… |
@@ -332,12 +332,13 @@ It is lossless: the JPEG bytes are copied. The edit is flattened to one blue seg
 ### Chapters (v1.5.0)
 If the project has markers, MKV exports carry them as Matroska chapters. MOV and MP4 get them through ffmpeg (QuickTime chapter tracks always start at 0:00, so the first chapter starts there even if its marker is later). Every video export also writes `<file>.chapters.txt` next to it, in the list format YouTube reads from a video description (`0:00 Intro`). A `0:00 Start` line is added if the first marker isn't at the very start. YouTube needs at least three chapters, each at least 10 seconds long.
 
-### GIF · selection (v1.8.0)
+### GIF / WebP (v1.8.0; WebP v1.11.0)
 
-Drag a range on the timeline and click **GIF · selection**. With no selection, the whole timeline is used. A small dialog asks for the **maximum width** (480, 640, 800 or 1024 px; a smaller recording is never upscaled) and the **frame rate** (10, 15 or 20 fps), then for a file name. The GIF loops forever and has no audio. Annotations, zooms, cursor effects and the webcam picture-in-picture inside the range are rendered into it, exactly as in an MP4 export.
+Drag a range on the timeline and click **GIF / WebP**. With no selection, the whole timeline is used. A small dialog asks for the **format** (GIF, or WebP when your ffmpeg has the `libwebp_anim` encoder), the **maximum width** (480, 640, 800 or 1024 px; a smaller recording is never upscaled) and the **frame rate** (10, 15 or 20 fps), (plus the **WebP quality**: Smaller 60, Balanced 75, Best 90), then for a file name. The animation loops forever and has no audio. Annotations, zooms, cursor effects and the webcam picture-in-picture inside the range are rendered into it, exactly as in an MP4 export.
 
 - **Colour quality:** ffmpeg runs twice. The first pass builds one optimal 256-colour palette for the whole clip (`palettegen`, difference-weighted so moving areas get the colours they need). The second pass dithers every frame against it (`paletteuse`, Bayer dither, changed-rectangle updates). That avoids the banding and flicker of a one-pass GIF, and it never holds the whole clip in memory.
-- **Limit:** 60 seconds. Longer ranges are refused with a hint to select a shorter one, because GIFs grow very quickly (a 60 s, 640 px, 15 fps GIF of a busy screen can pass 50 MB). For longer clips use MP4.
+- **WebP (v1.11.0):** one ffmpeg pass with `libwebp_anim` (lossy, full 24-bit colour, no 256-colour limit, so gradients and photos stay clean). It is usually several times smaller than the GIF of the same clip and plays in every current browser, chat app and document editor; very old viewers and some e-mail clients only show the first frame, so use GIF there. If your ffmpeg lacks the encoder, the dialog says so and GIF still works. Length limit: **120 seconds**.
+- **GIF limit:** 60 seconds. Longer ranges are refused with a hint to select a shorter one, because GIFs grow very quickly (a 60 s, 640 px, 15 fps GIF of a busy screen can pass 50 MB). For longer clips use MP4.
 - **Size tips:** lower the width first (file size falls with the square of it), then the frame rate. Static screens (slides, terminals) compress far better than video footage.
 - Like MOV/MP4 it needs ffmpeg (see below), writes to a `.part` file renamed only on success, shows progress and can be cancelled. It does not write a chapters file.
 
@@ -688,6 +689,11 @@ RECORD › **Shortcuts** is **off by default**. When it is on, ScreenReel notes 
 Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym of the key must be one of the list above); a project recovered after a crash has no captions (they are kept in memory until Stop); a caption is shown for 1.5 s and a newer one replaces an older one.
 
 ## 9. Changelog
+
+**1.11.0** (2026-12-08), animated WebP:
+- New: the export button is now **GIF / WebP**; the dialog gains **Format** and **WebP quality**. WebP is a single `libwebp_anim` pass (lossy, 24-bit colour, loops forever), up to 120 s (GIF stays at 60 s). The encoder is probed first (`ffmpeg_has_encoder`); a build without it gets a clear message instead of an ffmpeg error
+- Internal: `ffmpeg_gif` is now `ffmpeg_anim` (GIF two-pass or WebP one-pass); `GifCfg` gained `webp` and `quality`; same `.part` + rename, cancel and progress behaviour
+- `--selftest`: when ffmpeg has `libwebp_anim`, encodes the range as WebP and checks `RIFF…WEBP`, the `ANIM` and `ANMF` chunks (animated), the canvas width cap, progress, and that a cancelled WebP keeps an existing file
 
 **1.10.0** (2026-12-08), Black out redaction and screen filters:
 - New: **Black out** annotation tool (toolbar order: Blur, Pixelate, Black out). Solid black, irreversible. Project line `ov=K …`; older versions cannot read projects that use it
