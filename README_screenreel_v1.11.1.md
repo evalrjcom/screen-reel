@@ -1,12 +1,12 @@
-# ScreenReel v1.11.0 — User & Developer Guide
+# ScreenReel v1.11.1 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.11.0.rs` (single file, about 8,820 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.11.0.sh` |
-| CI | `.github/workflows/screenreel_v1.11.0.yml` |
+| Source | `screenreel_v1.11.1.rs` (single file, about 8,900 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.11.1.sh` |
+| CI | `.github/workflows/screenreel_v1.11.1.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -58,7 +58,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.11.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.11.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.11.1-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.11.1-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -689,6 +689,13 @@ RECORD › **Shortcuts** is **off by default**. When it is on, ScreenReel notes 
 Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym of the key must be one of the list above); a project recovered after a crash has no captions (they are kept in memory until Stop); a caption is shown for 1.5 s and a newer one replaces an older one.
 
 ## 9. Changelog
+
+**1.11.1** (2026-12-15), audit:
+- Fixed (security): redaction boxes now follow the picture through **Freeze**, **Insert freeze** and **Speed up**. Before, a freeze that started at a box edge, a freeze running past a box end, or speed-up rounding could leave a hidden frame uncovered in the export. Boxes are extended (or split) automatically; they can only grow, never shrink
+- Fixed: temporary files for GIF/WebP/MOV/MP4 export use unique hidden names, so a file of yours named like `x.srtmp.mkv` is never overwritten or deleted
+- Hardened: shortcut captions are sorted when a render starts, so a hand-edited project cannot hide one
+- `--selftest`: 300 random cut / freeze / insert-freeze / speed-up sequences must never show a once-covered source frame uncovered
+- Note: redaction applies to exports only; the project folder's recorded frames stay unredacted, so share exports, not the project folder
 
 **1.11.0** (2026-12-08), animated WebP:
 - New: the export button is now **GIF / WebP**; the dialog gains **Format** and **WebP quality**. WebP is a single `libwebp_anim` pass (lossy, 24-bit colour, loops forever), up to 120 s (GIF stays at 60 s). The encoder is probed first (`ffmpeg_has_encoder`); a build without it gets a clear message instead of an ffmpeg error

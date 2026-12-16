@@ -1,5 +1,5 @@
-//! ScreenReel v1.11.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.11.0.rs
+//! ScreenReel v1.11.1 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.11.1.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,12 @@
 //!
 //! Changelog
 //! ---------
+//! 1.11.1 AUDIT. Security: redaction (Blur / Pixelate / Black out) boxes now follow the picture
+//!        through Freeze, Insert freeze and Speed up. Before, a freeze starting at a box edge, a
+//!        freeze running past a box, or speed-up rounding could show a hidden frame uncovered in
+//!        the export (`redact_snapshot` / `redact_restore`; 300-sequence randomized selftest).
+//!        Robustness: GIF/WebP/MOV/MP4 temp files get unique hidden names (a user file named
+//!        `x.srtmp.mkv` is no longer overwritten and deleted); caption list is sorted defensively.
 //! 1.11.0 Animated WebP export (same range, width and fps options as GIF): full 24-bit colour,
 //!        alpha-free, typically 3-10x smaller than the GIF at the same size, so the length limit
 //!        is 120 s. Dialog gains Format and WebP quality; the button is now "GIF / WebP".
@@ -127,8 +133,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.11.0";
-const FILE_TAG: &str = "screenreel_v1.11.0";
+const VERSION: &str = "1.11.1";
+const FILE_TAG: &str = "screenreel_v1.11.1";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -2500,9 +2506,72 @@ impl Edit {
     }
 
     /// v1.4.0: move overlays with ripple edits; overlays squeezed to nothing are dropped.
+    fn ov_prune(&mut self) { self.ov.retain(|o| o.end > o.start); }
+
+    /// Source frame shown at every output frame.
+    fn src_map(&self) -> Vec<u32> {
+        let mut v = Vec::with_capacity(self.total() as usize);
+        for s in &self.segs { for k in 0..s.len() { v.push(s.src_at(k)); } }
+        v
+    }
+
+    /// v1.11.1 AUDIT FIX (redaction leak). Blur / Pixelate / Black out boxes are placed by
+    /// output time, but freezing, inserting a freeze and speed-ups move *picture content* in
+    /// time: a held frame can land outside its box (box starting exactly at the freeze point,
+    /// or a freeze that runs past the box end), and rounding in a speed-up could expose the last
+    /// covered frame. The guard records which source frames each redaction box hides before
+    /// the edit and, afterwards, extends the box (splitting it into extra boxes when the content
+    /// reappears elsewhere) so every output frame that shows a hidden source frame is covered.
+    /// Over-covering is possible, under-covering is not (selftest: 300 random edit sequences).
+    fn redact_snapshot(&self) -> Vec<(u32, u32)> {
+        let map = self.src_map();
+        let mut v = Vec::new();
+        for (i, o) in self.ov.iter().enumerate() {
+            if !matches!(o.kind, OvKind::Blur | OvKind::Pixelate | OvKind::Blackout) { continue; }
+            for f in o.start..o.end.min(map.len() as u32) { v.push((map[f as usize], i as u32)); }
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Second half of the redaction guard (see `redact_snapshot`); also prunes empty overlays.
+    fn redact_restore(&mut self, snap: Vec<(u32, u32)>) {
+        if !snap.is_empty() {
+            let map = self.src_map();
+            let mut runs: std::collections::BTreeMap<u32, Vec<(u32, u32)>> = Default::default();
+            for (f, &sf) in map.iter().enumerate() {
+                let lo = snap.partition_point(|p| p.0 < sf);
+                for p in snap[lo..].iter().take_while(|p| p.0 == sf) {
+                    let r = runs.entry(p.1).or_default();
+                    match r.last_mut() { Some(l) if l.1 == f as u32 => l.1 += 1, _ => r.push((f as u32, f as u32 + 1)) }
+                }
+            }
+            for (i, mut iv) in runs {
+                let i = i as usize;
+                let Some(o) = self.ov.get(i) else { continue };
+                if o.end > o.start { iv.push((o.start, o.end)); }
+                iv.sort_unstable();
+                let mut merged: Vec<(u32, u32)> = Vec::new();
+                for (a, b) in iv {
+                    match merged.last_mut() { Some(l) if a <= l.1 => l.1 = l.1.max(b), _ => merged.push((a, b)) }
+                }
+                if merged.is_empty() { continue; }
+                // at the overlay cap, fall back to one covering hull instead of extra boxes
+                if self.ov.len() + merged.len() - 1 > MAX_OVERLAYS { merged = vec![(merged[0].0, merged[merged.len() - 1].1)]; }
+                let base = self.ov[i].clone();
+                self.ov[i].start = merged[0].0;
+                self.ov[i].end = merged[0].1;
+                for &(a, b) in &merged[1..] { self.ov.push(Overlay { start: a, end: b, ..base.clone() }); }
+            }
+        }
+        self.ov_prune();
+    }
+
     fn ov_remap(&mut self, m: impl Fn(u32) -> u32) {
         for o in &mut self.ov { o.start = m(o.start); o.end = m(o.end); }
-        self.ov.retain(|o| o.end > o.start);
+        // v1.11.1: pruning moved to `ov_prune` so overlay indices stay stable until the
+        // redaction guard has run (see `redact_snapshot`)
         for k in &mut self.markers { k.frame = m(k.frame); } // v1.5.0
         for k in &mut self.keys { k.frame = m(k.frame); }    // v1.9.0
     }
@@ -2522,6 +2591,7 @@ impl Edit {
         if b <= a { return; }
         self.keys.retain(|k| k.frame < a || k.frame >= b); // v1.9.0: captions inside the cut go with it
         self.ov_remap(|f| if f <= a { f } else if f >= b { f - (b - a) } else { a });
+        self.ov_prune(); // v1.11.1
         let i = self.split(a);
         let j = self.split(b);
         self.segs.drain(i..j);
@@ -2541,10 +2611,12 @@ impl Edit {
     /// Insert `n` frames holding the frame at `at`; tracks get matching silence (ripple).
     fn insert_freeze(&mut self, at: u32, n: u32, spf: usize) {
         let Some(src) = self.src_frame(at).or_else(|| at.checked_sub(1).and_then(|p| self.src_frame(p))) else { return };
+        let guard = self.redact_snapshot(); // v1.11.1: the held frame must stay redacted
         let i = self.split(at);
         self.segs.insert(i, Seg::Hold { frame: src, len: n });
         self.normalize();
         self.ov_remap(|f| if f >= at { f.saturating_add(n) } else { f });
+        self.redact_restore(guard);
         for t in &mut self.tracks {
             let ch = t.ch as usize;
             let pos = at as usize * spf * ch;
@@ -2562,11 +2634,13 @@ impl Edit {
     fn freeze_range(&mut self, a: u32, b: u32) {
         if b <= a { return; }
         let Some(src) = self.src_frame(a) else { return };
+        let guard = self.redact_snapshot(); // v1.11.1: the copy of frame `a` must keep its box
         let i = self.split(a);
         let j = self.split(b);
         self.segs.drain(i..j);
         self.segs.insert(i, Seg::Hold { frame: src, len: b - a });
         self.normalize();
+        self.redact_restore(guard);
     }
 
     /// Shift a track by whole frames (positive = later).
@@ -2586,6 +2660,7 @@ impl Edit {
     /// exact new length (or silenced when `mute`). Returns the new end frame.
     fn speed_range(&mut self, a: u32, b: u32, sp: u32, mute: bool, spf: usize) -> u32 {
         if b <= a || sp < SPEED_MIN { return b; }
+        let guard = self.redact_snapshot(); // v1.11.1: rounding must never uncover a hidden frame
         let i = self.split(a);
         let j = self.split(b);
         let mut new: Vec<Seg> = Vec::with_capacity(j - i);
@@ -2610,6 +2685,7 @@ impl Edit {
         self.segs.splice(i..j, new);
         self.normalize();
         self.ov_remap(|f| if f <= a { f } else if f >= b { f - old_len + new_len } else { a + ((f - a) as u64 * new_len as u64 / old_len as u64) as u32 });
+        self.redact_restore(guard);
         for t in &mut self.tracks {
             let ch = t.ch as usize;
             let (s0, e0) = ((a as usize * spf * ch).min(t.data.len()), (b as usize * spf * ch).min(t.data.len()));
@@ -3664,7 +3740,8 @@ impl RenderCtx {
         let mut map = Vec::with_capacity(edit.total() as usize);
         for s in &edit.segs { for k in 0..s.len() { map.push(s.src_at(k)); } }
         let ev = out_events(src, edit); // v1.4.1
-        let keys: Vec<(u32, String)> = if fx.key_caps { edit.keys.iter().map(|k| (k.frame, k.text.clone())).collect() } else { vec![] };
+        let mut keys: Vec<(u32, String)> = if fx.key_caps { edit.keys.iter().map(|k| (k.frame, k.text.clone())).collect() } else { vec![] };
+        keys.sort_by_key(|k| k.0); // v1.11.1 AUDIT: key_at() binary-searches; a hand-edited project file may be unsorted
         let mut c = RenderCtx { keys, key_hold: (src.fps as f32 * 1.5) as u32, src: src.clone(), map, ov: edit.ov.clone(), fx, zoom: vec![], ring_n: (src.fps / 2).max(3), ev, need: vec![] };
         c.build_zoom();
         c.build_need();
@@ -4893,6 +4970,14 @@ impl GifCfg {
 }
 
 /// v1.11.0: is `name` listed by `ffmpeg -encoders`? (some minimal builds lack libwebp)
+/// v1.11.1 AUDIT: unique sibling temp name (pid + nanos) so a user's own file can never be
+/// clobbered or deleted by our cleanup.
+fn uniq_tmp(path: &Path, suffix: &str) -> PathBuf {
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "out".into());
+    path.with_file_name(format!(".{name}.{}.{ns}.{suffix}", std::process::id()))
+}
+
 fn ffmpeg_has_encoder(exe: &Path, name: &str) -> bool {
     ffmpeg_cmd(exe).args(["-hide_banner", "-encoders"]).stdin(std::process::Stdio::null()).output()
         .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().any(|w| w == name)).unwrap_or(false)
@@ -4916,7 +5001,7 @@ fn ffmpeg_anim(exe: &Path, input: &Path, output: &Path, cfg: GifCfg, dur_us: u64
         return ffmpeg_exec(exe, &[input], &[], &["-an", "-vf", &gif_chain(cfg), "-c:v", "libwebp_anim", "-lossless", "0", "-q:v", &q,
                            "-compression_level", "4", "-loop", "0", "-f", "webp"], output, dur_us, progress, cancel, span);
     }
-    let pal = output.with_extension("srpal.png");
+    let pal = uniq_tmp(output, "srpal.png"); // v1.11.1: never collides with a user file
     let mid = span.0 + (span.1 - span.0) / 3; // palette pass is the cheaper third
     let chain = gif_chain(cfg);
     let r = (|| {
@@ -6993,7 +7078,7 @@ fn start_gif_export(app: &Shared, ui: &Ui) {
     let dur_us = sub.total() as u64 * 1_000_000 / fps as u64;
     spawn_job(app, ui, if cfg.webp { "Exporting WebP" } else { "Exporting GIF" }, move |pg, cc| {
         let t0 = Instant::now();
-        let tmp = path.with_extension("srtmp.mkv");
+        let tmp = uniq_tmp(&path, "srtmp.mkv"); // v1.11.1 AUDIT: unique name, a user file called x.srtmp.mkv is never overwritten/deleted
         let r = export_mkv(&tmp, &src, &sub, pg, cc, (0, 400))
             .and_then(|_| ffmpeg_anim(&ff, &tmp, &path, cfg, dur_us, pg, cc, (400, 1000)));
         let _ = std::fs::remove_file(&tmp);
@@ -7074,7 +7159,7 @@ fn start_export(app: &Shared, ui: &Ui, kind: &'static str) {
             ("mkv", _) => export_mkv(&path, &src, &edit, pg, cc, (0, 1000))?,
             ("wav", _) => export_wav(&path, &src, &edit, pg, cc)?,
             (_, Some(ff)) => {
-                let tmp = path.with_extension("srtmp.mkv");
+                let tmp = uniq_tmp(&path, "srtmp.mkv"); // v1.11.1 AUDIT: unique name, a user file called x.srtmp.mkv is never overwritten/deleted
                 // MOV is a quick remux; MP4 re-encodes, so ffmpeg gets most of the bar.
                 let split = if kind == "mov" { 500 } else { 150 };
                 let r = export_mkv(&tmp, &src, &edit, pg, cc, (0, split))
@@ -8594,6 +8679,49 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         assert!(RenderCtx::new(&src, &off).is_none(), "hidden captions must not force a re-encode");
         println!("captions: chord rules, cut remap, 1.5 s badge window, hide switch ok");
     }
+    let leftover_pal = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().any(|e| e.file_name().to_string_lossy().contains(".srpal.png"))).unwrap_or(false);
+    // v1.11.1 AUDIT: redaction must follow the *picture*, not the clock. Property test: whatever
+    // random cut / freeze / speed-up / insert-freeze sequence the user applies, every output frame
+    // that shows a source frame which was covered by a redaction box at any point before the
+    // operation must still be covered afterwards (over-covering is fine, a leak is not).
+    {
+        let redact = |o: &Overlay| matches!(o.kind, OvKind::Blur | OvKind::Pixelate | OvKind::Blackout);
+        let covered = |e: &Edit, f: u32| e.ov.iter().any(|o| redact(o) && o.start <= f && f < o.end);
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut next = |n: u32| -> u32 { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; (rng % n.max(1) as u64) as u32 };
+        let spf = 1600usize;
+        for round in 0..300 {
+            let n = 60 + next(60);
+            let mut e = Edit { segs: vec![Seg::Src { start: 0, len: n }], ..Default::default() };
+            for k in 0..1 + next(3) {
+                let a = next(n - 4); let b = (a + 2 + next(n - a - 2)).min(n);
+                let kind = [OvKind::Blackout, OvKind::Blur, OvKind::Pixelate][(k % 3) as usize].clone();
+                e.ov.push(Overlay { start: a, end: b, x: 0.1, y: 0.1, w: 0.5, h: 0.5, color: 0, kind });
+            }
+            let hidden: std::collections::HashSet<u32> = (0..n).filter(|&f| covered(&e, f)).filter_map(|f| e.src_frame(f)).collect();
+            for step in 0..6 {
+                let t = e.total();
+                if t < 12 { break; }
+                let (a, b) = { let a = next(t - 3); (a, (a + 1 + next(t - a - 1)).min(t)) };
+                let what = next(4);
+                let desc = match what {
+                    0 => { e.cut_many(&[(a, b.min(a + 1 + next(10)))], spf); format!("cut_many {a}..{b}") }
+                    1 => { let at = next(t); let k = 1 + next(12); e.insert_freeze(at, k, spf); format!("insert_freeze at {at} x{k}") }
+                    2 => { e.freeze_range(a, b); format!("freeze_range {a}..{b}") }
+                    _ => { let sp = [150u32, 200, 300, 400][next(4) as usize]; e.speed_range(a, b, sp, false, spf); format!("speed_range {a}..{b} x{sp}") }
+                };
+                for f in 0..e.total() {
+                    if let Some(sf) = e.src_frame(f) {
+                        assert!(!hidden.contains(&sf) || covered(&e, f), "REDACTION LEAK: round {round} step {step} after {desc}: output frame {f} shows hidden source frame {sf} uncovered (ov {:?})",
+                            e.ov.iter().map(|o| (o.start, o.end)).collect::<Vec<_>>());
+                    }
+                }
+                // `hidden` is fixed at the start: boxes that merely happen to land on a frame the user never
+                // redacted (a freeze copy under a box) do not make that frame secret
+            }
+        }
+        println!("redaction: 300 random edit sequences never exposed a covered frame");
+    }
     // v1.10.0: Black out is truly black (JPEG noise aside), blur/pixelate are not, the rest of the
     // frame is untouched, and a full-screen box covers everything
     {
@@ -8664,14 +8792,14 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
             let gw = u16::from_le_bytes([head[6], head[7]]) as u32;
             assert!(gw <= 320 && gw > 0, "GIF width must respect the cap: {gw}");
             assert_eq!(gpg.load(Relaxed), 1000, "GIF progress must finish at the span end");
-            assert!(!gif.with_extension("srpal.png").exists(), "palette temp left behind");
+            assert!(!leftover_pal(out), "palette temp left behind");
             // a cancelled or failed GIF never touches an existing file of that name
             let keep = out.join("selftest_keep.gif");
             std::fs::write(&keep, b"previous good gif").map_err(es)?;
             assert!(ffmpeg_anim(&ff, &gmkv, &keep, cfg, gdur, &gpg, &AtomicBool::new(true), (0, 1000)).is_err());
             assert!(ffmpeg_anim(&ff, &out.join("no_such.mkv"), &keep, cfg, gdur, &gpg, &AtomicBool::new(false), (0, 1000)).is_err());
             assert_eq!(std::fs::read(&keep).map_err(es)?, b"previous good gif", "failed GIF destroyed the existing file");
-            assert!(!keep.with_extension("srpal.png").exists(), "palette temp left behind after failure");
+            assert!(!leftover_pal(out), "palette temp left behind after failure");
             // v1.11.0: animated WebP from the same clip (when this ffmpeg has libwebp)
             if ffmpeg_has_encoder(&ff, "libwebp_anim") {
                 let wp = out.join("selftest.webp");
