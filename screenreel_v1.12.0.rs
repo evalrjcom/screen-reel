@@ -1,5 +1,5 @@
-//! ScreenReel v1.11.1 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.11.1.rs
+//! ScreenReel v1.12.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.12.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,13 @@
 //!
 //! Changelog
 //! ---------
+//! 1.12.0 UI/UX redesign. The seven-row button dock is now a persistent transport card (New /
+//!        Open / Save, Play, time, level meter, Undo / Redo / Cut / Marker / Fit) plus a tab bar
+//!        (Record, Edit, Audio, Annotate, Export; Ctrl+1..5) with two tidy rows per tab, so the
+//!        preview and timeline get about 130 px more height. Clickable welcome screen with
+//!        Record Screen / Record Region / Open cards, rounded flat buttons with hover glow, panel
+//!        cards, the dock follows the workflow (Record tab with no project, Edit tab once one is
+//!        open), F1 / "? Shortcuts" help. No behaviour change: every widget and callback is kept.
 //! 1.11.1 AUDIT. Security: redaction (Blur / Pixelate / Black out) boxes now follow the picture
 //!        through Freeze, Insert freeze and Speed up. Before, a freeze starting at a box edge, a
 //!        freeze running past a box, or speed-up rounding could show a hidden frame uncovered in
@@ -31,7 +38,7 @@
 //! 1.10.0 Black out: a solid, irreversible redaction box next to Blur and Pixelate (toolbar
 //!        order: Blur, Pixelate, Black out). With any of the three tools a plain click (no drag)
 //!        covers the whole screen. `ov=K` project lines; zoom tool is now tool 7 (TOOL_ZOOM).
-//! 1.9.0  Opt-in shortcut captions (RECORD > Shortcuts): Ctrl/Alt/Win chords from a key
+//! 1.9.0  Opt-in shortcut captions (Record tab > Shortcuts): Ctrl/Alt/Win chords from a key
 //!        whitelist are recorded and drawn as a badge for 1.5 s; plain typing, Shift+letter
 //!        and AltGr are never captured. Stored as editable `key=` lines; Effects... can hide
 //!        or delete them.
@@ -118,7 +125,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::mpsc::{self, Receiver, Sender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -133,8 +140,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.11.1";
-const FILE_TAG: &str = "screenreel_v1.11.1";
+const VERSION: &str = "1.12.0";
+const FILE_TAG: &str = "screenreel_v1.12.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -449,7 +456,7 @@ impl Ev {
 /// never lost at 10 fps; the capture thread swaps them out once per frame.
 #[derive(Default)]
 struct InputShared { x: std::sync::atomic::AtomicI32, y: std::sync::atomic::AtomicI32, held: AtomicU32, latch: AtomicU32, ok: AtomicBool,
-    /// v1.9.0: shortcut capture is off unless the user ticked RECORD > Shortcuts
+    /// v1.9.0: shortcut capture is off unless the user ticked Record tab > Shortcuts
     want_keys: AtomicBool, chords: Mutex<Vec<String>> }
 
 impl InputShared {
@@ -470,7 +477,7 @@ impl InputShared {
 }
 
 // ---- v1.9.0: shortcut captions -----------------------------------------------------------
-// PRIVACY: opt-in (RECORD > Shortcuts, off by default). Only *chords* are recorded: a
+// PRIVACY: opt-in (Record tab > Shortcuts, off by default). Only *chords* are recorded: a
 // Ctrl / Alt / Win(Super) modifier held together with a key from a small whitelist (A-Z, 0-9,
 // F1-F12, Enter, Esc, Tab, Space, Backspace, Del, arrows, Home/End/PageUp/PageDown). Plain
 // typing and Shift+letter (capitals) are never recorded, and on Windows anything involving
@@ -5400,7 +5407,7 @@ impl App {
         self.after_edit();
     }
 
-    /// `live_fx`: v1.4.0 voice chain applied while narrating (RECORD › Live voice FX).
+    /// `live_fx`: v1.4.0 voice chain applied while narrating (Record tab › Live voice FX).
     fn start_narration(&mut self, mic: Option<String>, live_fx: Option<VoiceFx>) -> Res<()> {
         if self.proj.is_none() { return Err("record or open a project first".into()); }
         if self.narr.is_some() { return Ok(()); }
@@ -5475,6 +5482,21 @@ struct Ui {
     // v1.4.0
     cam: Choice, live_fx: CheckButton, voicefx: Button, duck: Button, tools: Vec<fltk::button::RadioButton>, ov_color: Choice,
     ov_del: Button, ov_text: Button, ov_time: Button, autozoom: Button, effects: Button,
+    // v1.12.0: tabbed dock
+    col: Flex, tabs: Vec<fltk::button::RadioButton>, pages: Vec<Vec<Flex>>, help: Button,
+}
+
+/// v1.12.0 UI: the dock tabs (Ctrl+1..5 switch them).
+const TAB_NAMES: [&str; 5] = ["Record", "Edit", "Audio", "Annotate", "Export"];
+
+/// v1.12.0: show one dock tab; hidden rows take no space (Flex skips them), so the preview
+/// and timeline get everything the old 7-row dock used to waste.
+fn show_tab(ui: &Ui, i: usize) {
+    let mut ui = ui.clone();
+    for (k, p) in ui.pages.iter_mut().enumerate() { for r in p.iter_mut() { if k == i { r.show() } else { r.hide() } } }
+    for (k, b) in ui.tabs.iter_mut().enumerate() { b.set_value(k == i); }
+    ui.col.layout();
+    ui.win.redraw();
 }
 
 /// Speed choices (x100) shown in the "Speed" menu, in order.
@@ -5742,6 +5764,19 @@ fn edit_text_dialog(cur: &str) -> Option<String> {
 }
 
 /// Mouse handling on the preview: select/move/resize overlays, or draw a new one.
+/// v1.12.0: the three welcome cards (Record Screen, Record Region, Open) centred in the preview.
+fn welcome_cards(x: i32, y: i32, w: i32, h: i32) -> [(i32, i32, i32, i32); 3] {
+    let cw = ((w - 80) / 3).clamp(120, 210);
+    let ch = 92;
+    let total = cw * 3 + 32;
+    let x0 = x + (w - total) / 2;
+    let y0 = y + (h - ch) / 2 + 10;
+    [(x0, y0, cw, ch), (x0 + cw + 16, y0, cw, ch), (x0 + 2 * (cw + 16), y0, cw, ch)]
+}
+
+/// v1.12.0: text of the F1 / "Shortcuts" help dialog.
+const HELP_TEXT: &str = "QUICK START\n  1. Record tab: Record Screen or Record Region (stop with the same button).\n  2. Edit: drag on the timeline to select, Del to cut, F to freeze.\n  3. Annotate: Text, Arrow, Blur, Pixelate, Black out, Step, Zoom. Use Black out for secrets.\n  4. Export tab: MKV is instant; MP4 for upload sites; GIF / WebP for short clips.\n\nSHORTCUTS\n  Space  play / pause (double-tap: back to start)\n  Del or Ctrl+X  cut the selection     F  insert freeze     M  marker (Shift+M renames)\n  Ctrl+Z / Ctrl+Y  undo / redo     Ctrl+S  save     Ctrl+N  new\n  Left / Right  one frame     Home / End  start / end     Esc  clear selection\n  Ctrl+1 … Ctrl+5  switch dock tab     F1  this help";
+
 fn preview_event(app: &Shared, ui: &Ui, ev: Event) -> bool {
     let Ok(mut a) = app.try_borrow_mut() else { return false };
     if a.proj.is_none() || a.job.is_some() || a.narr.is_some() || a.total() == 0 { return false; }
@@ -5932,7 +5967,7 @@ fn voice_fx_dialog(app: &Shared, ui: &Ui) {
     let mut w = Window::default().with_size(520, 380).with_label("Voice FX");
     dlg_title(520, "Voice FX chain");
     dlg_info(38, 520, 40, "Order: EQ (with rumble filter) → noise reduction → gate → de-esser → compressor. \
-The same chain can run live while you record (RECORD › Live voice FX).");
+The same chain can run live while you record (Record tab › Live voice FX).");
     let nr = CheckButton::new(16, 84, 480, 26, "Noise reduction (RNNoise neural filter: fans, hum, keyboard)");
     nr.set_checked(fx.nr);
     let gate = CheckButton::new(16, 116, 220, 26, "Noise gate, threshold (dBFS)");
@@ -5966,7 +6001,7 @@ The same chain can run live while you record (RECORD › Live voice FX).");
         deess: ds.value() as f32, comp: comp.value().max(0) as u8 }.sanitized();
     if code == 1 {
         let r = save_voice_fx(v);
-        app.borrow_mut().status = match r { Ok(()) => format!("Live voice FX saved: {} (tick RECORD › Live voice FX to use it)", v.summary()), Err(e) => format!("Could not save: {e}") };
+        app.borrow_mut().status = match r { Ok(()) => format!("Live voice FX saved: {} (tick Record tab › Live voice FX to use it)", v.summary()), Err(e) => format!("Could not save: {e}") };
         let lf = ui.live_fx.clone();
         if v.active() { lf.set_checked(true); }
         refresh(app, ui);
@@ -6074,7 +6109,7 @@ fn effects_dialog(app: &Shared, ui: &Ui) {
     for c in [&mut pos, &mut shape] { c.set_color(rgb(C_PANEL)); }
     if !has_cam {
         for mut wd in [cam.as_base_widget(), pos.as_base_widget(), shape.as_base_widget(), size.as_base_widget(), blur.as_base_widget(), mirror.as_base_widget()] { wd.deactivate(); }
-        dlg_info(296, 500, 20, "No webcam was recorded (RECORD › Webcam).");
+        dlg_info(296, 500, 20, "No webcam was recorded (Record tab › Webcam).");
     }
     let ncaps = app.borrow().proj.as_ref().map(|p| p.edit.keys.len()).unwrap_or(0);
     let mut caps = CheckButton::new(16, 306, 468, 26, format!("Show shortcut captions ({ncaps} recorded: Ctrl/Alt/Win key combinations)").as_str());
@@ -6228,6 +6263,12 @@ fn refresh(app: &Shared, ui: &Ui) {
     let Ok(mut a) = app.try_borrow_mut() else { return };
     let mut ui = ui.clone();
     let has = a.proj.is_some();
+    // v1.12.0: follow the workflow: no project -> Record tab; a project just appeared -> Edit tab
+    {
+        static LAST: AtomicU8 = AtomicU8::new(0);
+        let now = if has { 2 } else { 1 };
+        if LAST.swap(now, Relaxed) != now { show_tab(&ui, if has { 1 } else { 0 }); }
+    }
     let total = a.total();
     let fps = a.fps();
     let busy = a.job.is_some() || a.narr.is_some();
@@ -7317,6 +7358,7 @@ const C_REC: (u8, u8, u8) = (170, 48, 48);
 const C_PLAY: (u8, u8, u8) = (40, 128, 76);
 const C_ACCENT: (u8, u8, u8) = (44, 96, 168);
 const C_FX: (u8, u8, u8) = (150, 104, 30);
+const C_CTRL: (u8, u8, u8) = (62, 66, 77); // v1.12.0: control surface on a panel row
 
 fn rgb(c: (u8, u8, u8)) -> Color { Color::from_rgb(c.0, c.1, c.2) }
 
@@ -7342,8 +7384,21 @@ fn btn(label: &str, tip: &str, role: Option<(u8, u8, u8)>) -> Button {
         b.set_selection_color(rgb((c.0 / 2 + 20, c.1 / 2 + 20, c.2 / 2 + 20)));
         b.set_label_color(Color::White);
     } else {
-        b.set_color(rgb(C_PANEL));
+        b.set_color(rgb(C_CTRL));
     }
+    // v1.12.0: flat rounded buttons with a hover glow (colour restored on leave)
+    b.set_frame(FrameType::RFlatBox);
+    b.set_down_frame(FrameType::RFlatBox);
+    let base = b.color();
+    let lit = { let (r, g, bl) = base.to_rgb(); Color::from_rgb(r.saturating_add(22), g.saturating_add(22), bl.saturating_add(22)) };
+    b.handle(move |w, ev| {
+        match ev {
+            Event::Enter if w.active() => { w.set_color(lit); w.redraw(); }
+            Event::Leave | Event::Hide | Event::Deactivate => { w.set_color(base); w.redraw(); }
+            _ => {}
+        }
+        false
+    });
     b
 }
 
@@ -7368,9 +7423,19 @@ fn divider(r: &mut Flex) {
 
 /// One dock row: fixed-width widgets left-aligned; a trailing spacer absorbs extra width so
 /// nothing stretches into giant buttons on wide screens.
-fn row() -> Flex { let mut r = Flex::default().row(); r.set_pad(4); r }
+fn row() -> Flex {
+    let mut r = Flex::default().row();
+    r.set_pad(4);
+    r.set_margin(3);
+    r.set_frame(FrameType::RFlatBox); // v1.12.0: each row is a rounded panel card
+    r.set_color(rgb(C_PANEL));
+    r
+}
 
-fn end_row(col: &mut Flex, r: Flex) { Frame::default(); r.end(); col.fixed(&r, 30); }
+fn end_row(col: &mut Flex, r: Flex) { Frame::default(); r.end(); col.fixed(&r, 36); }
+
+/// v1.12.0: end a row that belongs to a dock tab page (shown/hidden by `show_tab`).
+fn end_page_row(col: &mut Flex, r: Flex, page: &mut Vec<Flex>) { Frame::default(); r.end(); col.fixed(&r, 36); page.push(r); }
 
 /// v1.4.0: audio backends can fire their error callback hundreds of times a second once a
 /// device disappears (seen with ALSA: snd_pcm_avail_delay I/O error). Log the first few and
@@ -7398,10 +7463,60 @@ fn build_ui(app: &Shared) -> Ui {
     preview.set_frame(FrameType::FlatBox);
     preview.set_color(Color::Black);
 
-    const CAP: i32 = 70;
-    // Row 1: capture
+    // ---- v1.12.0 dock: a persistent transport card, a tab bar and one page of two rows per
+    // tab (Record / Edit / Audio / Annotate / Export). Every widget keeps its old field, so the
+    // callbacks, refresh() and the selftests are untouched; only the layout changed.
+    let mut pages: Vec<Vec<Flex>> = vec![Vec::new(); TAB_NAMES.len()];
+
+    // Persistent card: project, transport, level meter, quick edit.
     let mut r = row();
-    caption(&mut r, "RECORD", CAP);
+    let new = btn("New", "Close this project and start fresh  (Ctrl+N)", None);
+    let open = btn("Open…", "Open a project folder (project.txt)", None);
+    let save = btn("Save", "Save the project  (Ctrl+S)", None);
+    divider(&mut r);
+    let play = btn("▶ Play", "Play / pause  (Space). Double-tap Space: back to start", Some(C_PLAY));
+    let mut time = Frame::default().with_label("00:00.00 / 00:00.00");
+    time.set_frame(FrameType::RFlatBox);
+    time.set_color(rgb(C_FIELD));
+    time.set_label_font(Font::Courier);
+    time.set_label_size(14);
+    let mut meter = Frame::default();
+    meter.set_tooltip("Output level (peak, dBFS). Aim for speech peaks in the yellow zone.");
+    divider(&mut r);
+    let undo = btn("Undo", "Undo  (Ctrl+Z)", None);
+    let redo = btn("Redo", "Redo  (Ctrl+Y)", None);
+    let cut = btn("Cut", "Delete the selection (ripple)  (Del, Ctrl+X)", None);
+    let marker = btn("+ Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
+    let fitz = btn("⇔ Fit", "Zoom the timeline to show everything", None);
+    r.fixed(&new, 62); r.fixed(&open, 76); r.fixed(&save, 62); r.fixed(&play, 90); r.fixed(&time, 160); r.fixed(&meter, 128);
+    r.fixed(&undo, 74); r.fixed(&redo, 74); r.fixed(&cut, 70); r.fixed(&marker, 88); r.fixed(&fitz, 64);
+    end_row(&mut col, r);
+
+    // Tab bar
+    let mut tr = Flex::default().row();
+    tr.set_pad(2);
+    let mut tabs = Vec::new();
+    for (i, n) in TAB_NAMES.iter().enumerate() {
+        let mut b = fltk::button::RadioButton::default().with_label(n);
+        b.set_tooltip(&format!("{n} tools  (Ctrl+{})", i + 1));
+        b.set_frame(FrameType::FlatBox);
+        b.set_down_frame(FrameType::FlatBox);
+        b.set_color(rgb(C_BG));
+        b.set_selection_color(rgb(C_CTRL));
+        b.set_label_size(13);
+        b.set_label_font(Font::HelveticaBold);
+        b.clear_visible_focus();
+        tr.fixed(&b, 96);
+        tabs.push(b);
+    }
+    Frame::default();
+    let help = btn("?  Shortcuts", "Keyboard shortcuts and quick start  (F1)", None);
+    tr.fixed(&help, 104);
+    tr.end();
+    col.fixed(&tr, 26);
+
+    // ---- Record
+    let mut r = row();
     let rec_full = btn("● Record Screen", "Record the whole screen (all monitors)", Some(C_REC));
     let rec_region = btn("● Record Region", "Drag a rectangle to record part of the screen", Some(C_REC));
     let mut fps = Choice::default();
@@ -7423,14 +7538,12 @@ fn build_ui(app: &Shared) -> Ui {
     cam.add_choice("Webcam: off");
     for (_, n) in &app.borrow().cams { cam.add_choice(&format!("Webcam: {}", esc(&n.replace(['/', '|', '&', '_', '\\'], " ")))); }
     cam.set_value(0);
-    cam.set_tooltip("Also record a webcam for a picture-in-picture overlay (shape, size, blur: ANNOTATE › Effects…)");
-    r.fixed(&rec_full, 136); r.fixed(&rec_region, 136); r.fixed(&fps, 76); r.fixed(&quality, 178);
-    r.fixed(&half, 78); r.fixed(&cursor, 70); r.fixed(&cam, 230);
-    end_row(&mut col, r);
+    cam.set_tooltip("Also record a webcam for a picture-in-picture overlay (shape, size, blur: Annotate tab › Effects…)");
+    r.fixed(&rec_full, 140); r.fixed(&rec_region, 140); r.fixed(&fps, 76); r.fixed(&quality, 184);
+    r.fixed(&half, 86); r.fixed(&cursor, 78); r.fixed(&cam, 220);
+    end_page_row(&mut col, r, &mut pages[0]);
 
-    // Row 1b: audio inputs
     let mut r = row();
-    caption(&mut r, "AUDIO IN", CAP);
     let mut mic = Choice::default();
     mic.add_choice("Mic: off");
     mic.add_choice("Mic: default");
@@ -7442,61 +7555,40 @@ fn build_ui(app: &Shared) -> Ui {
 Linux: needs PulseAudio or PipeWire. Use headphones to keep speaker sound out of the mic.");
     let mut live_fx = CheckButton::default().with_label("Live voice FX");
     live_fx.set_tooltip("Polish the mic while recording: noise reduction, gate, EQ, de-esser, compressor.\n\
-Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
+Configure the chain in the Audio tab › Voice FX… (\"Save for live recording\").");
     let mut keys = CheckButton::default().with_label("Shortcuts");
-    keys.set_tooltip("Show keyboard shortcuts (Ctrl / Alt / Win + a key) as captions in the video.\nOnly such combinations are recorded: typing, capital letters and passwords are never captured.\nOff by default; hide or delete the captions later in ANNOTATE > Effects...");
-    r.fixed(&mic, 240); r.fixed(&sys, 112); r.fixed(&live_fx, 120); r.fixed(&keys, 100);
-    end_row(&mut col, r);
+    keys.set_tooltip("Show keyboard shortcuts (Ctrl / Alt / Win + a key) as captions in the video.\nOnly such combinations are recorded: typing, capital letters and passwords are never captured.\nOff by default.");
+    r.fixed(&mic, 240); r.fixed(&sys, 120); r.fixed(&live_fx, 126); r.fixed(&keys, 112);
+    end_page_row(&mut col, r, &mut pages[0]);
 
-    // Row 2: project + export
+    // ---- Edit
     let mut r = row();
-    caption(&mut r, "PROJECT", CAP);
-    let new = btn("New", "Close this project and start fresh  (Ctrl+N)", None);
-    let open = btn("Open…", "Open a project folder (project.txt)", None);
-    let save = btn("Save", "Save the project  (Ctrl+S)", None);
-    divider(&mut r);
-    caption(&mut r, "EXPORT", 54);
-    let exp_mkv = btn("MKV · instant", "Matroska, no re-encode: exports at disk speed, zero quality loss", Some(C_ACCENT));
-    let exp_mov = btn("MOV · lossless", "QuickTime via ffmpeg -c copy (no re-encode). Needs ffmpeg.", Some(C_ACCENT));
-    let exp_mp4 = btn("MP4 · H.264", "H.264 + AAC for upload sites (re-encodes). Needs ffmpeg.", Some(C_ACCENT));
-    let exp_gif = btn("GIF / WebP", "Animated GIF or WebP of the selected range (or the whole timeline if nothing is selected). Max 60 s (GIF) or 120 s (WebP). Needs ffmpeg.", Some(C_ACCENT));
-    let exp_wav = btn("WAV · audio mix", "The stereo mix of all unmuted tracks", Some(C_ACCENT));
-    r.fixed(&new, 70); r.fixed(&open, 80); r.fixed(&save, 70);
-    r.fixed(&exp_mkv, 120); r.fixed(&exp_mov, 124); r.fixed(&exp_mp4, 116); r.fixed(&exp_gif, 116); r.fixed(&exp_wav, 130);
-    end_row(&mut col, r);
-
-    // Row 3: transport + edit
-    let mut r = row();
-    caption(&mut r, "PLAY · EDIT", CAP);
-    let play = btn("▶ Play", "Play / pause  (Space). Double-tap Space: back to start", Some(C_PLAY));
-    let mut time = Frame::default().with_label("00:00.00 / 00:00.00");
-    time.set_frame(FrameType::FlatBox);
-    time.set_color(rgb(C_FIELD));
-    time.set_label_font(Font::Courier);
-    time.set_label_size(14);
-    let mut meter = Frame::default();
-    meter.set_tooltip("Output level (peak, dBFS). Aim for speech peaks in the yellow zone.");
-    divider(&mut r);
-    let cut = btn("Cut", "Delete the selection (ripple)  (Del, Ctrl+X)", None);
     let ifreeze = btn("Insert freeze", "Insert a still of the current frame; tracks get silence  (F)", None);
     let mut fsecs = Spinner::default();
     fsecs.set_range(0.1, 600.0); fsecs.set_step(0.5); fsecs.set_value(2.0);
     fsecs.set_tooltip("Insert-freeze length in seconds");
-    let freeze_sel = btn("Freeze sel.", "Hold the first frame across the selection; audio keeps playing", None);
+    let freeze_sel = btn("Freeze selection", "Hold the first frame across the selection; audio keeps playing", None);
     divider(&mut r);
-    let undo = btn("Undo", "Undo  (Ctrl+Z)", None);
-    let redo = btn("Redo", "Redo  (Ctrl+Y)", None);
-    divider(&mut r);
-    let narr = btn("● Narrate", "Re-record narration over the selection (or from the playhead)", Some(C_REC));
-    let fitz = btn("⇔ Fit", "Zoom the timeline to show everything", None);
-    let marker = btn("+ Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
-    r.fixed(&play, 84); r.fixed(&time, 156); r.fixed(&meter, 132); r.fixed(&cut, 50); r.fixed(&ifreeze, 104);
-    r.fixed(&fsecs, 54); r.fixed(&freeze_sel, 92); r.fixed(&undo, 56); r.fixed(&redo, 56); r.fixed(&narr, 96); r.fixed(&fitz, 60); r.fixed(&marker, 84);
-    end_row(&mut col, r);
+    let speed_lbl = Frame::default().with_label("Speed").with_align(Align::Right | Align::Inside);
+    let mut speed = Choice::default();
+    for sp in SPEEDS { speed.add_choice(&format!("{}×", fmt_speed(sp))); }
+    speed.set_value(2);
+    let mut speed_mute = CheckButton::default().with_label("Mute audio");
+    speed_mute.set_tooltip("Off: audio is time-compressed with pitch preserved (speech stays natural).\nOn: the sped-up range is silent.");
+    let speed_btn = btn("» Speed up selection", "Play the selected range faster (ripple, lossless video). Undo with Ctrl+Z.", None);
+    r.fixed(&ifreeze, 110); r.fixed(&fsecs, 58); r.fixed(&freeze_sel, 130); r.fixed(&speed_lbl, 46); r.fixed(&speed, 66); r.fixed(&speed_mute, 106); r.fixed(&speed_btn, 160);
+    end_page_row(&mut col, r, &mut pages[1]);
 
-    // Row 4: track
     let mut r = row();
-    caption(&mut r, "TRACK", CAP);
+    let find_dead = btn("Find dead air…", "Find stretches where all audio is silent AND the picture does not change", None);
+    let rm_dead = btn("Remove dead air", "Cut all highlighted dead-air regions in one undoable step", None);
+    let compact = btn("Compact…", "Rewrite the recording to hold only frames the edit uses (frees disk; clears undo)", None);
+    caption(&mut r, "Tip: drag on the timeline to select a range, then Cut (Del) or Speed up.", 460);
+    r.fixed(&find_dead, 120); r.fixed(&rm_dead, 160); r.fixed(&compact, 96);
+    end_page_row(&mut col, r, &mut pages[1]);
+
+    // ---- Audio
+    let mut r = row();
     let mut track = Choice::default();
     track.set_tooltip("Selected audio track (or click its lane on the timeline)");
     let mute = btn("Mute", "Mute / unmute the selected track", None);
@@ -7510,37 +7602,22 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     let import = btn("+ Audio file…", "Add an audio file (or a video's audio) at the playhead", None);
     let replace = btn("Swap…", "Replace the selected track's audio with a file", None);
     let remove = btn("× Remove", "Delete the selected track", None);
-    divider(&mut r);
+    r.fixed(&track, 190); r.fixed(&mute, 62); r.fixed(&gain, 110); r.fixed(&shl, 52); r.fixed(&shr, 52);
+    r.fixed(&newt, 76); r.fixed(&import, 116); r.fixed(&replace, 70); r.fixed(&remove, 84);
+    end_page_row(&mut col, r, &mut pages[2]);
+
+    let mut r = row();
     let comp = btn("Opto compressor…", "Warm CL 1B-style optical compressor for the selected track (mic)", Some(C_FX));
     let voicefx = btn("Voice FX…", "Noise reduction, gate, EQ, de-esser and compressor for the selected track (or for live recording)", Some(C_FX));
-    r.fixed(&track, 170); r.fixed(&mute, 56); r.fixed(&gain, 100); r.fixed(&shl, 44); r.fixed(&shr, 44);
-    r.fixed(&newt, 76); r.fixed(&import, 110); r.fixed(&replace, 66); r.fixed(&remove, 84); r.fixed(&comp, 140); r.fixed(&voicefx, 90);
-    end_row(&mut col, r);
-
-    // Row 5: whole-project tools
-    let mut r = row();
-    caption(&mut r, "TOOLS", CAP);
     let norm = btn("Normalize levels…", "Bring every track to the same loudness (LUFS) with a -1 dBFS peak ceiling", Some(C_FX));
     let duck = btn("Auto-duck…", "Lower system audio / music automatically while you speak", Some(C_FX));
     divider(&mut r);
-    let speed_lbl = Frame::default().with_label("Speed").with_align(Align::Right | Align::Inside);
-    let mut speed = Choice::default();
-    for sp in SPEEDS { speed.add_choice(&format!("{}×", fmt_speed(sp))); }
-    speed.set_value(2);
-    let mut speed_mute = CheckButton::default().with_label("Mute audio");
-    speed_mute.set_tooltip("Off: audio is time-compressed with pitch preserved (speech stays natural).\nOn: the sped-up range is silent.");
-    let speed_btn = btn("» Speed up sel.", "Play the selected range faster (ripple, lossless video). Undo with Ctrl+Z.", None);
-    divider(&mut r);
-    let find_dead = btn("Find dead air…", "Find stretches where all audio is silent AND the picture does not change", None);
-    let rm_dead = btn("Remove dead air", "Cut all highlighted dead-air regions in one undoable step", None);
-    let compact = btn("Compact…", "Rewrite the recording to hold only frames the edit uses (frees disk; clears undo)", None);
-    r.fixed(&norm, 140); r.fixed(&duck, 96); r.fixed(&speed_lbl, 40); r.fixed(&speed, 62); r.fixed(&speed_mute, 96); r.fixed(&speed_btn, 118);
-    r.fixed(&find_dead, 116); r.fixed(&rm_dead, 150); r.fixed(&compact, 90);
-    end_row(&mut col, r);
+    let narr = btn("● Narrate", "Re-record narration over the selection (or from the playhead)", Some(C_REC));
+    r.fixed(&comp, 150); r.fixed(&voicefx, 100); r.fixed(&norm, 150); r.fixed(&duck, 106); r.fixed(&narr, 110);
+    end_page_row(&mut col, r, &mut pages[2]);
 
-    // Row 6 (v1.4.0): annotations
+    // ---- Annotate
     let mut r = row();
-    caption(&mut r, "ANNOTATE", CAP);
     let tips = ["Select / move / resize overlays in the preview (double-click text to edit)", "Text callout: drag a box (or click) on the preview",
         "Arrow: drag from tail to tip", "Blur: soften an area (drag a box, or click for the whole screen)",
         "Pixelate: hard to reverse (drag a box, or click for the whole screen)",
@@ -7550,27 +7627,45 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     for (i, n) in TOOL_NAMES.iter().enumerate() {
         let mut b = fltk::button::RadioButton::default().with_label(n);
         b.set_tooltip(tips[i]);
-        b.set_frame(FrameType::FlatBox);
-        b.set_color(rgb(C_PANEL));
+        b.set_frame(FrameType::RFlatBox);
+        b.set_down_frame(FrameType::RFlatBox);
+        b.set_color(rgb(C_CTRL));
         b.set_selection_color(rgb(C_ACCENT));
         b.set_label_size(13);
         if i == 0 { b.set_value(true); }
-        r.fixed(&b, match i { 4 => 66, 5 => 74, _ => 52 });
+        r.fixed(&b, match i { 4 => 72, 5 => 80, _ => 58 });
         tools.push(b);
     }
     let mut ov_color = Choice::default();
     for (n, _) in OV_COLORS { ov_color.add_choice(n); }
     ov_color.set_value(0);
     ov_color.set_tooltip("Colour for new annotations (also recolours the selected one)");
-    divider(&mut r);
+    r.fixed(&ov_color, 84);
+    end_page_row(&mut col, r, &mut pages[3]);
+
+    let mut r = row();
     let ov_del = btn("Delete", "Delete the selected overlay  (Del)", None);
     let ov_text = btn("Edit text…", "Edit the selected text callout", None);
     let ov_time = btn("Time = selection", "Show the selected overlay during the timeline selection", None);
     divider(&mut r);
     let autozoom = btn("Auto zoom", "Zoom and follow the cursor wherever you clicked or typed (replaces earlier auto zooms)", Some(C_ACCENT));
-    let effects = btn("Effects…", "Cursor highlight, click rings, webcam picture-in-picture", Some(C_ACCENT));
-    r.fixed(&ov_color, 76); r.fixed(&ov_del, 62); r.fixed(&ov_text, 84); r.fixed(&ov_time, 120); r.fixed(&autozoom, 92); r.fixed(&effects, 80);
-    end_row(&mut col, r);
+    let effects = btn("Effects…", "Cursor highlight, click rings, webcam picture-in-picture, shortcut captions", Some(C_ACCENT));
+    r.fixed(&ov_del, 70); r.fixed(&ov_text, 96); r.fixed(&ov_time, 128); r.fixed(&autozoom, 104); r.fixed(&effects, 96);
+    end_page_row(&mut col, r, &mut pages[3]);
+
+    // ---- Export
+    let mut r = row();
+    let exp_mkv = btn("MKV · instant", "Matroska, no re-encode: exports at disk speed, zero quality loss", Some(C_ACCENT));
+    let exp_mov = btn("MOV · lossless", "QuickTime via ffmpeg -c copy (no re-encode). Needs ffmpeg.", Some(C_ACCENT));
+    let exp_mp4 = btn("MP4 · H.264", "H.264 + AAC for upload sites (re-encodes). Needs ffmpeg.", Some(C_ACCENT));
+    let exp_gif = btn("GIF / WebP", "Animated GIF or WebP of the selected range (or the whole timeline if nothing is selected). Max 60 s (GIF) or 120 s (WebP). Needs ffmpeg.", Some(C_ACCENT));
+    let exp_wav = btn("WAV · audio mix", "The stereo mix of all unmuted tracks", Some(C_ACCENT));
+    r.fixed(&exp_mkv, 130); r.fixed(&exp_mov, 130); r.fixed(&exp_mp4, 124); r.fixed(&exp_gif, 124); r.fixed(&exp_wav, 140);
+    end_page_row(&mut col, r, &mut pages[4]);
+
+    let mut r = row();
+    caption(&mut r, "MKV is instant and lossless · MP4 for upload sites · GIF / WebP use the selected range · redaction boxes are baked into every export", 900);
+    end_page_row(&mut col, r, &mut pages[4]);
 
     let mut timeline = Frame::default();
     timeline.set_frame(FrameType::FlatBox);
@@ -7583,18 +7678,19 @@ Configure the chain in TRACK › Voice FX… (\"Save for live recording\").");
     col.end();
     win.end();
     win.make_resizable(true);
-    for mut c in [fps.clone(), quality.clone(), mic.clone(), track.clone(), speed.clone(), cam.clone(), ov_color.clone()] { c.set_color(rgb(C_PANEL)); c.set_label_size(13); c.set_text_size(13); }
+    for mut c in [fps.clone(), quality.clone(), mic.clone(), track.clone(), speed.clone(), cam.clone(), ov_color.clone()] { c.set_color(rgb(C_CTRL)); c.set_label_size(13); c.set_text_size(13); }
     let ui = Ui { win, rec_full, rec_region, fps, quality, half, cursor, keys, mic, sys, open, save, exp_mkv, exp_mov, exp_mp4, exp_gif, exp_wav,
         preview, play, time, cut, ifreeze, fsecs, freeze_sel, undo, redo, narr, fitz, marker, track, mute, gain, shl, shr, newt, import,
         replace, remove, timeline, status, new, speed, speed_mute, speed_btn, find_dead, rm_dead, compact, comp, norm, meter,
-        cam, live_fx, voicefx, duck, tools, ov_color, ov_del, ov_text, ov_time, autozoom, effects };
+        cam, live_fx, voicefx, duck, tools, ov_color, ov_del, ov_text, ov_time, autozoom, effects, col: col.clone(), tabs, pages, help };
     // Buttons should not steal Space/Enter (used as shortcuts).
     for mut b in [ui.rec_full.clone(), ui.rec_region.clone(), ui.open.clone(), ui.save.clone(), ui.exp_mkv.clone(), ui.exp_mov.clone(),
         ui.exp_mp4.clone(), ui.exp_gif.clone(), ui.exp_wav.clone(), ui.play.clone(), ui.cut.clone(), ui.ifreeze.clone(), ui.freeze_sel.clone(), ui.undo.clone(),
         ui.redo.clone(), ui.narr.clone(), ui.fitz.clone(), ui.marker.clone(), ui.mute.clone(), ui.shl.clone(), ui.shr.clone(), ui.newt.clone(),
         ui.import.clone(), ui.replace.clone(), ui.remove.clone(), ui.new.clone(), ui.speed_btn.clone(), ui.find_dead.clone(),
         ui.rm_dead.clone(), ui.compact.clone(), ui.comp.clone(), ui.norm.clone(), ui.voicefx.clone(), ui.duck.clone(),
-        ui.ov_del.clone(), ui.ov_text.clone(), ui.ov_time.clone(), ui.autozoom.clone(), ui.effects.clone()] { b.clear_visible_focus(); }
+        ui.ov_del.clone(), ui.ov_text.clone(), ui.ov_time.clone(), ui.autozoom.clone(), ui.effects.clone(), ui.help.clone()] { b.clear_visible_focus(); }
+    show_tab(&ui, 0);
     for mut b in ui.tools.clone() { b.clear_visible_focus(); }
     ui
 }
@@ -7641,6 +7737,9 @@ fn handle_key(a: &Shared, u: &Ui) -> bool {
         if u.new.active() { u.new.clone().do_callback(); }
         return true;
     }
+    // v1.12.0: dock tabs and help work even with no project open
+    if k == Key::F1 { u.help.clone().do_callback(); return true; }
+    if ctrl { if let Some(d) = (1..=TAB_NAMES.len()).find(|&d| k == Key::from_char(char::from_digit(d as u32, 10).unwrap_or('1'))) { show_tab(u, d - 1); return true; } }
     let Ok(mut s) = a.try_borrow_mut() else { return false };
     if s.proj.is_none() || s.job.is_some() { return false; }
     if s.narr.is_some() {
@@ -7704,6 +7803,15 @@ fn handle_key(a: &Shared, u: &Ui) -> bool {
 }
 
 fn wire(app: &Shared, ui: &Ui) {
+    // v1.12.0: dock tabs + help
+    for (i, mut b) in ui.tabs.clone().into_iter().enumerate() {
+        let u = ui.clone();
+        b.set_callback(move |_| show_tab(&u, i));
+    }
+    {
+        let mut h = ui.help.clone();
+        h.set_callback(move |_| { dialog::message_title("ScreenReel: quick start and shortcuts"); dialog::message_default(HELP_TEXT); });
+    }
     macro_rules! cb {
         ($w:expr, |$a:ident, $u:ident| $body:block) => {{
             let ($a, $u) = (app.clone(), ui.clone());
@@ -7735,10 +7843,38 @@ fn wire(app: &Shared, ui: &Ui) {
                     draw::pop_clip();
                 }
             } else if s.proj.is_none() {
-                draw::set_draw_color(Color::from_rgb(150, 150, 150));
-                draw::set_font(Font::Helvetica, 16);
-                draw::draw_text2(&format!("{APP_NAME} v{VERSION}\n\n● Record Screen / ● Record Region to begin\n\nSpace play/pause · Space Space back to 0 · Del/Ctrl+X cut · F insert freeze\nCtrl+Z/Y undo/redo · Ctrl+S save · Ctrl+N new\n\nAfter recording: TRACK › Opto compressor for the mic, TOOLS › Normalize levels"),
-                    f.x(), f.y(), f.w(), f.h(), Align::Center);
+                // v1.12.0: clickable welcome screen instead of a wall of grey text
+                let (mx, my) = app::get_mouse();
+                let (wx, wy) = f.window().map(|w| (w.x_root(), w.y_root())).unwrap_or((0, 0));
+                let (cx, cy) = (mx - wx, my - wy);
+                draw::set_draw_color(rgb(C_TEXT));
+                draw::set_font(Font::HelveticaBold, 30);
+                let cards = welcome_cards(f.x(), f.y(), f.w(), f.h());
+                let top = cards[0].1;
+                draw::draw_text2(APP_NAME, f.x(), top - 112, f.w(), 40, Align::Center);
+                draw::set_draw_color(rgb(C_CAPTION));
+                draw::set_font(Font::Helvetica, 14);
+                draw::draw_text2("Record your screen, trim it, annotate it, hide what is private, export anywhere.", f.x(), top - 64, f.w(), 22, Align::Center);
+                let items = [("● Record Screen", "Whole desktop, mic and system audio", C_REC), ("● Record Region", "Drag a rectangle to capture", C_REC), ("Open project…", "Continue an earlier recording", C_ACCENT)];
+                for (i, (t, sub, col)) in items.iter().enumerate() {
+                    let (x, y, w, h) = cards[i];
+                    let hot = cx >= x && cx < x + w && cy >= y && cy < y + h;
+                    let k: u8 = if hot { 28 } else { 0 };
+                    draw::set_draw_color(Color::from_rgb((col.0 / 2).saturating_add(k), (col.1 / 2).saturating_add(k), (col.2 / 2).saturating_add(k)));
+                    draw::draw_rounded_rectf(x, y, w, h, 10);
+                    draw::set_draw_color(Color::from_rgb(col.0.saturating_add(k), col.1.saturating_add(k), col.2.saturating_add(k)));
+                    draw::draw_rounded_rect(x, y, w, h, 10);
+                    draw::set_draw_color(Color::White);
+                    draw::set_font(Font::HelveticaBold, 17);
+                    draw::draw_text2(t, x, y + 18, w, 26, Align::Center);
+                    draw::set_draw_color(Color::from_rgb(200, 205, 215));
+                    draw::set_font(Font::Helvetica, 12);
+                    draw::draw_text2(sub, x + 8, y + 52, w - 16, 34, Align::Center | Align::Wrap);
+                }
+                draw::set_draw_color(rgb(C_CAPTION));
+                draw::set_font(Font::Helvetica, 12);
+                draw::draw_text2("Space play/pause  ·  Del cut  ·  F insert freeze  ·  M marker  ·  Ctrl+Z undo  ·  Ctrl+1…5 switch tabs  ·  F1 all shortcuts",
+                    f.x(), cards[0].1 + cards[0].3 + 28, f.w(), 20, Align::Center);
             }
         });
     }
@@ -7753,6 +7889,18 @@ fn wire(app: &Shared, ui: &Ui) {
                 Event::KeyDown => return handle_key(&a, &u),
                 Event::Push => { let _ = f.take_focus(); }
                 _ => {}
+            }
+            // v1.12.0: welcome cards are clickable (and glow on hover) while no project is open
+            if matches!(ev, Event::Push | Event::Move | Event::Enter | Event::Leave) && a.try_borrow().map(|s| s.proj.is_none()).unwrap_or(false) {
+                if ev == Event::Push {
+                    let (mx, my) = (app::event_x(), app::event_y());
+                    let cards = welcome_cards(f.x(), f.y(), f.w(), f.h());
+                    if let Some(i) = cards.iter().position(|&(x, y, w, h)| mx >= x && mx < x + w && my >= y && my < y + h) {
+                        let mut b = match i { 0 => u.rec_full.clone(), 1 => u.rec_region.clone(), _ => u.open.clone() };
+                        if b.active() { b.do_callback(); }
+                        return true;
+                    }
+                } else { f.redraw(); }
             }
             preview_event(&a, &u, ev)
         });

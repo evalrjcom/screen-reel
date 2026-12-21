@@ -1,12 +1,12 @@
-# ScreenReel v1.11.1 — User & Developer Guide
+# ScreenReel v1.12.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.11.1.rs` (single file, about 8,900 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.11.1.sh` |
-| CI | `.github/workflows/screenreel_v1.11.1.yml` |
+| Source | `screenreel_v1.12.0.rs` (single file, about 8,900 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.12.0.sh` |
+| CI | `.github/workflows/screenreel_v1.12.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -37,7 +37,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Compact project | Rewrites the recording so it keeps only the frames your edit uses. Cut footage and dead air stop taking disk space. |
 | Narration re-record | Plays the video and records the mic over the selection (or from the playhead to the end), replacing that part of the track. |
 | Audio tracks | Add, swap, remove, mute, set gain (0–200 %) and nudge by ±1 frame. Imports WAV, MP3, FLAC, OGG, M4A/AAC and the audio from MP4, MKV or MOV files. |
-| Shortcut captions (v1.9.0) | Tick **RECORD › Shortcuts** before recording to show keyboard shortcuts (for example `Ctrl+Shift+S`) as a caption badge at the bottom of the picture for 1.5 s. Only Ctrl / Alt / Win combinations are recorded (see Privacy below). **ANNOTATE › Effects…** hides or deletes them. |
+| Shortcut captions (v1.9.0) | Tick **Record tab › Shortcuts** before recording to show keyboard shortcuts (for example `Ctrl+Shift+S`) as a caption badge at the bottom of the picture for 1.5 s. Only Ctrl / Alt / Win combinations are recorded (see Privacy below). **Annotate tab › Effects…** hides or deletes them. |
 | Export | **MKV**: instant, no video re-encode. **MOV**: lossless remux through ffmpeg. **MP4**: H.264 re-encode through ffmpeg, on the GPU when available. **GIF / WebP** (v1.8.0, WebP v1.11.0): the selected range as an animated GIF or animated WebP through ffmpeg. **WAV**: the audio mix. |
 | Projects | **New**, **Open…** and **Save**. Saved as a folder you can reopen. Undo/redo keeps up to 64 steps (fewer on very long tracks; see §8). |
 
@@ -58,12 +58,12 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.11.1-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.11.1-windows-x86_64.exe`).
-2. Pick an fps, a quality and (optionally) a **Webcam** in the **RECORD** row, and a microphone in the **AUDIO IN** row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
+1. Run the binary (`screenreel_v1.12.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.12.0-windows-x86_64.exe`).
+2. Pick an fps, a quality and (optionally) a **Webcam** on the **Record** tab, and a microphone on its second row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
 5. Click **■ Stop**. The recording opens in the editor and is already saved as a project in `~/Videos/ScreenReel/rec_YYYYMMDD_HHMMSS/` (`%USERPROFILE%\Videos\ScreenReel\…` on Windows; the timestamp is in UTC).
-6. Edit, then click **MKV · instant** (EXPORT, in the PROJECT row). For speech, run **Opto compressor…** on the mic track and **Normalize levels…** before exporting.
+6. Edit, then click **MKV · instant** (**Export** tab). For speech, run **Opto compressor…** on the mic track and **Normalize levels…** before exporting.
 
 ### Capture settings
 
@@ -104,17 +104,16 @@ If the encoders can't keep up, a frame is duplicated rather than letting audio d
 
 ### The control dock
 
-All controls sit in one dock under the video preview. The preview takes the rest of the window. There are seven labelled rows, ordered by when you use them:
+A persistent card sits under the video preview, with a tab bar below it. The preview and timeline take the rest of the window. Switch tabs by clicking or with Ctrl+1 to Ctrl+5; the dock opens on **Record** and moves to **Edit** when a project opens. **F1** or **? Shortcuts** shows a quick start.
 
-| Row | Contains |
+| Where | Contains |
 |---|---|
-| **RECORD** | ● Record Screen, ● Record Region, fps, quality, Half-res, Cursor, Webcam |
-| **AUDIO IN** | mic, System audio, Live voice FX |
-| **PROJECT · EXPORT** | New, Open…, Save, then MKV · instant, MOV · lossless, MP4 · H.264, GIF / WebP, WAV · audio mix |
-| **PLAY · EDIT** | ▶ Play, time, level meter, Cut, Insert freeze (+ seconds), Freeze sel., Undo, Redo, ● Narrate, ⇔ Fit, + Marker |
-| **TRACK** | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove, **Opto compressor…**, **Voice FX…** |
-| **TOOLS** | **Normalize levels…**, **Auto-duck…**, Speed (picker, Mute audio, » Speed up sel.), Find dead air…, Remove dead air, Compact… |
-| **ANNOTATE** | tools (Select, Text, Arrow, Blur, Pixelate, Black out, Step, Zoom), colour, Delete, Edit text…, Time = selection, **Auto zoom**, **Effects…** |
+| **Always visible** | New, Open…, Save, ▶ Play, time, level meter, Undo, Redo, Cut, + Marker, ⇔ Fit |
+| **Record** tab | ● Record Screen, ● Record Region, fps, quality, Half-res, Cursor, Webcam; mic, System audio, Live voice FX, Shortcuts |
+| **Edit** tab | Insert freeze (+ seconds), Freeze selection, Speed (picker, Mute audio, » Speed up selection); Find dead air…, Remove dead air, Compact… |
+| **Audio** tab | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove; **Opto compressor…**, **Voice FX…**, **Normalize levels…**, **Auto-duck…**, ● Narrate |
+| **Annotate** tab | tools (Select, Text, Arrow, Blur, Pixelate, Black out, Step, Zoom), colour; Delete, Edit text…, Time = selection, **Auto zoom**, **Effects…** |
+| **Export** tab | MKV · instant, MOV · lossless, MP4 · H.264, GIF / WebP, WAV · audio mix |
 
 Colour carries meaning: red records, green plays, blue exports or applies, amber is audio FX. Every control has a fixed width with a spacer at the end of its row, so nothing stretches into giant buttons on wide monitors. Every button has a tooltip showing its shortcut. Unavailable actions are dimmed rather than hidden, so the layout never jumps. The whole app uses one dark theme that matches the timeline and video.
 
@@ -150,7 +149,7 @@ These work when the timeline or window has focus.
 
 ### Live voice chain and Voice FX (v1.4.0)
 
-**Voice FX…** (TRACK row) opens the voice chain. It runs in this order:
+**Voice FX…** (Audio tab) opens the voice chain. It runs in this order:
 
 | Stage | What it does |
 |---|---|
@@ -166,11 +165,11 @@ Live processing is permanent for that take. If you want to keep the raw mic, lea
 
 ### Auto-duck (v1.4.0)
 
-**Auto-duck…** (TOOLS row) lowers one track (usually **System** or music) whenever another (usually **Mic**) has speech. You set the depth (3–30 dB, default 12) and the voice threshold (default −40 dBFS). The gain moves on a 10 ms envelope with 80 ms attack, 300 ms hold and 600 ms release, so the music comes back smoothly between sentences. One undo step.
+**Auto-duck…** (Audio tab) lowers one track (usually **System** or music) whenever another (usually **Mic**) has speech. You set the depth (3–30 dB, default 12) and the voice threshold (default −40 dBFS). The gain moves on a 10 ms envelope with 80 ms attack, 300 ms hold and 600 ms release, so the music comes back smoothly between sentences. One undo step.
 
 ### Annotations (v1.4.0)
 
-Pick a tool in the **ANNOTATE** row and drag on the preview:
+Pick a tool in the **Annotate** tab and drag on the preview:
 
 | Tool | Result |
 |---|---|
@@ -194,7 +193,7 @@ Turn rings and the highlight on or off under **Effects…**. Clicks are sampled 
 
 ### Webcam picture-in-picture (v1.4.0)
 
-Choose a camera in the RECORD row before recording. Under **Effects…** you can show or hide it and set the corner, size (10–45 % of the width), shape (circle, rounded, square), **background blur** and **mirror**. Changes are undoable and affect only export and preview; the camera recording itself isn't changed.
+Choose a camera in the Record tab before recording. Under **Effects…** you can show or hide it and set the corner, size (10–45 % of the width), shape (circle, rounded, square), **background blur** and **mirror**. Changes are undoable and affect only export and preview; the camera recording itself isn't changed.
 
 Background blur keeps a soft oval for the head and shoulders sharp and blurs the rest. It is a fixed shape, not person segmentation, so it works best when you sit centred in the frame.
 
@@ -677,7 +676,7 @@ This release is a full line-by-line audit of v1.3.0. Every change is marked `// 
 
 ### Shortcut captions (v1.9.0)
 
-RECORD › **Shortcuts** is **off by default**. When it is on, ScreenReel notes when you press a **Ctrl, Alt or Win (Super) combination with a key from a short list**: A–Z, 0–9, F1–F12, Enter, Esc, Tab, Space, Backspace, Del, the arrow keys, Home, End, PageUp and PageDown. Each one becomes a caption such as `Ctrl+Shift+S` that appears at the bottom centre of the picture for 1.5 s. The badge is drawn after any zoom, so it is never magnified or cropped.
+Record tab › **Shortcuts** is **off by default**. When it is on, ScreenReel notes when you press a **Ctrl, Alt or Win (Super) combination with a key from a short list**: A–Z, 0–9, F1–F12, Enter, Esc, Tab, Space, Backspace, Del, the arrow keys, Home, End, PageUp and PageDown. Each one becomes a caption such as `Ctrl+Shift+S` that appears at the bottom centre of the picture for 1.5 s. The badge is drawn after any zoom, so it is never magnified or cropped.
 
 **Privacy rules, built in:**
 - Plain typing is never recorded. Neither are capital letters (Shift+letter), symbols, or any key combination that does not include Ctrl, Alt or Win. Typed text and passwords therefore cannot be reconstructed from a project.
@@ -689,6 +688,14 @@ RECORD › **Shortcuts** is **off by default**. When it is on, ScreenReel notes 
 Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym of the key must be one of the list above); a project recovered after a crash has no captions (they are kept in memory until Stop); a caption is shown for 1.5 s and a newer one replaces an older one.
 
 ## 9. Changelog
+
+**1.12.0** (2026-12-21), UI/UX redesign:
+- New layout: a persistent card on top of the dock (New, Open, Save, Play, time, level meter, Undo, Redo, Cut, Marker, Fit) and a tab bar below it with **Record**, **Edit**, **Audio**, **Annotate** and **Export** (Ctrl+1 to Ctrl+5). Each tab has two rows; the preview and timeline get about 130 px more height than the old seven-row dock
+- New: clickable welcome screen (Record Screen, Record Region, Open project) with hover highlight; the dock opens on the Record tab, and jumps to Edit when a project appears
+- New: **F1** or the **? Shortcuts** button opens a quick start and shortcut list
+- Look: rounded flat buttons with hover glow, rows as panel cards; role colours unchanged (red = record, green = play, blue = export/apply, amber = FX)
+- Where things moved: Narrate, Opto compressor, Voice FX, Normalize and Auto-duck are on the **Audio** tab; Insert freeze, Freeze selection, Speed up, dead air and Compact on **Edit**; tools, colour, Auto zoom and Effects on **Annotate**; all exports on **Export**. No feature was removed
+- Internal: only `build_ui` layout, `show_tab`, the welcome drawing and `handle_key` changed; widgets and callbacks are the same
 
 **1.11.1** (2026-12-15), audit:
 - Fixed (security): redaction boxes now follow the picture through **Freeze**, **Insert freeze** and **Speed up**. Before, a freeze that started at a box edge, a freeze running past a box end, or speed-up rounding could leave a hidden frame uncovered in the export. Boxes are extended (or split) automatically; they can only grow, never shrink
@@ -709,7 +716,7 @@ Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym 
 - `--selftest` adds: `K` overlay round trip and bad-line rejection; the render path produces black inside a box (and for a full-screen box) from a real recording; exact zeros inside / untouched outside on a synthetic gradient; blur changes only the box and is not black; oversized boxes clip to the frame
 
 **1.9.0** (2026-12-08), opt-in shortcut captions:
-- New: **RECORD › Shortcuts** (off by default) records Ctrl/Alt/Win chords from a key whitelist and draws them as a caption badge for 1.5 s. Plain typing, Shift+letter and Windows AltGr are never captured; paused input is dropped. Stored as editable `key=` project lines, remapped by cuts, freezes and speed-ups. Effects… can hide or delete them
+- New: **Record tab › Shortcuts** (off by default) records Ctrl/Alt/Win chords from a key whitelist and draws them as a caption badge for 1.5 s. Plain typing, Shift+letter and Windows AltGr are never captured; paused input is dropped. Stored as editable `key=` project lines, remapped by cuts, freezes and speed-ups. Effects… can hide or delete them
 - Internal: `chord_label`, `keysym_name` (Linux) and `vk_name` (Windows) are pure functions covered by the selftest; `FxSettings` gained `key_caps` (9th field of the `fx=` line; older projects default to on); `RenderCtx` gained a sorted caption list, `key_at()` and the matching `need` spans
 - `--selftest` records a real take while xdotool types `hello`, Shift+b, Ctrl+S and Ctrl+Shift+Left, and asserts that exactly `Ctrl+S` and `Ctrl+Shift+Left` were captured. It also checks the chord rules, cut remap, the 1.5 s window against `needs_slow`, byte-copy of frames outside it, the hide switch, and save/load
 
@@ -785,7 +792,7 @@ Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym 
 - **Opto compressor** (warm CL 1B-style) for the mic or any track: soft-knee optical cell with program-dependent release and a tube warmth stage; 5 presets, live transfer curve, A/B audition on the video, one-step apply
 - **Normalize levels**: BS.1770 gated LUFS normalization of all or the selected track to −14/−16/−19/−23 LUFS, with a −1 dBFS look-ahead limiter
 - **Output level meter** with peak hold; **soft −1 dBFS ceiling** instead of hard clipping in playback and exports
-- **New UI**: every control moved into one dark, grouped dock under the preview (RECORD · PROJECT/EXPORT · PLAY/EDIT · TRACK · TOOLS); fixed widths (no stretched buttons on wide screens); colour-coded roles; tooltips with shortcuts
+- **New UI**: every control moved into one dark, grouped dock under the preview (a persistent transport card plus Record / Edit / Audio / Annotate / Export tabs since v1.12.0); fixed widths (no stretched buttons on wide screens); colour-coded roles; tooltips with shortcuts
 - `--selftest` adds loudness, limiter-ceiling, compressor gain and tube-stage checks
 
 **1.2.0** (2026-11-27):
