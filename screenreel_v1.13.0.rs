@@ -1,5 +1,5 @@
-//! ScreenReel v1.12.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.12.0.rs
+//! ScreenReel v1.13.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.13.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,13 @@
 //!
 //! Changelog
 //! ---------
+//! 1.13.0 Workflow upgrade. Project browser (Open… and the welcome card show a thumbnail grid of
+//!        earlier recordings; double-click opens, "Browse files…" keeps the file dialog). Command
+//!        palette (Ctrl+K: type a few letters of any action). Recording presets (Tutorial, Bug
+//!        report, Demo GIF, Narrated demo). Drag the bar above the controls to resize the
+//!        timeline. Selection length shown next to the tabs. Hold Ctrl to see the tab numbers.
+//!        Interface size Ctrl +/-/0 (remembered, `prefs.txt`). Not in this release: light theme,
+//!        offline auto-captions, auto-redact, mic level on the REC bar (see the guide).
 //! 1.12.0 UI/UX redesign. The seven-row button dock is now a persistent transport card (New /
 //!        Open / Save, Play, time, level meter, Undo / Redo / Cut / Marker / Fit) plus a tab bar
 //!        (Record, Edit, Audio, Annotate, Export; Ctrl+1..5) with two tidy rows per tab, so the
@@ -135,13 +142,13 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
 use fltk::{
     app, button::{Button, CheckButton}, dialog, draw, enums::{Align, Color, Cursor, Event, Font, FrameType, Key, Shortcut},
-    frame::Frame, group::Flex, image::RgbImage, menu::Choice, misc::Spinner, prelude::*,
+    browser::HoldBrowser, enums::CallbackTrigger, frame::Frame, group::Flex, image::RgbImage, input::Input, menu::Choice, misc::Spinner, prelude::*,
     valuator::{HorNiceSlider, HorValueSlider}, window::Window,
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.12.0";
-const FILE_TAG: &str = "screenreel_v1.12.0";
+const VERSION: &str = "1.13.0";
+const FILE_TAG: &str = "screenreel_v1.13.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -5484,6 +5491,8 @@ struct Ui {
     ov_del: Button, ov_text: Button, ov_time: Button, autozoom: Button, effects: Button,
     // v1.12.0: tabbed dock
     col: Flex, tabs: Vec<fltk::button::RadioButton>, pages: Vec<Vec<Flex>>, help: Button,
+    // v1.13.0
+    split: Frame, selinfo: Frame, preset: Choice,
 }
 
 /// v1.12.0 UI: the dock tabs (Ctrl+1..5 switch them).
@@ -6314,6 +6323,10 @@ fn refresh(app: &Shared, ui: &Ui) {
             ui.mute.set_label(if t.muted { "Unmute" } else { "Mute" });
         }
     }
+    ui.selinfo.set_label(&match a.sel {
+        Some((x, y)) if y > x => format!("Selection {} s · {} frames", fmt_speed(((y - x) as u64 * 100 / fps.max(1) as u64) as u32), y - x),
+        _ => String::new(),
+    });
     ui.play.set_label(if a.play.playing.load(Relaxed) { "|| Pause" } else { "▶ Play" });
     ui.time.set_label(&format!("{} / {}", fmt_time(a.playhead, fps), fmt_time(total, fps)));
     let dirty = a.proj.as_ref().map(|p| p.dirty).unwrap_or(false);
@@ -6347,8 +6360,7 @@ fn esc(s: &str) -> String { s.replace('@', "@@") }
 fn alert(msg: &str) { dialog::alert_default(&esc(msg)); }
 
 fn rec_dir() -> PathBuf {
-    let base = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-        .map(PathBuf::from).map(|h| h.join("Videos").join(APP_NAME)).unwrap_or_else(|| PathBuf::from(APP_NAME));
+    let base = rec_base();
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64;
     // civil-from-days (H. Hinnant), UTC
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
@@ -7462,6 +7474,15 @@ fn build_ui(app: &Shared) -> Ui {
     let mut preview = Frame::default();
     preview.set_frame(FrameType::FlatBox);
     preview.set_color(Color::Black);
+    // v1.13.0: drag this bar to resize the timeline (preview <-> timeline split)
+    let mut split = Frame::default();
+    split.set_tooltip("Drag to resize the timeline");
+    split.draw(|f| {
+        draw::draw_rect_fill(f.x(), f.y(), f.w(), f.h(), rgb(C_BG));
+        draw::set_draw_color(rgb(C_CAPTION));
+        for k in -2..=2 { draw::draw_rectf(f.x() + f.w() / 2 + k * 8 - 1, f.y() + f.h() / 2 - 1, 3, 3); }
+    });
+    col.fixed(&split, 8);
 
     // ---- v1.12.0 dock: a persistent transport card, a tab bar and one page of two rows per
     // tab (Record / Edit / Audio / Annotate / Export). Every widget keeps its old field, so the
@@ -7488,8 +7509,8 @@ fn build_ui(app: &Shared) -> Ui {
     let cut = btn("Cut", "Delete the selection (ripple)  (Del, Ctrl+X)", None);
     let marker = btn("+ Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
     let fitz = btn("⇔ Fit", "Zoom the timeline to show everything", None);
-    r.fixed(&new, 62); r.fixed(&open, 76); r.fixed(&save, 62); r.fixed(&play, 90); r.fixed(&time, 160); r.fixed(&meter, 128);
-    r.fixed(&undo, 74); r.fixed(&redo, 74); r.fixed(&cut, 70); r.fixed(&marker, 88); r.fixed(&fitz, 64);
+    r.fixed(&new, 58); r.fixed(&open, 72); r.fixed(&save, 58); r.fixed(&play, 88); r.fixed(&time, 152); r.fixed(&meter, 96);
+    r.fixed(&undo, 64); r.fixed(&redo, 64); r.fixed(&cut, 58); r.fixed(&marker, 84); r.fixed(&fitz, 62); // fits the 1000 px minimum window
     end_row(&mut col, r);
 
     // Tab bar
@@ -7509,7 +7530,9 @@ fn build_ui(app: &Shared) -> Ui {
         tr.fixed(&b, 96);
         tabs.push(b);
     }
-    Frame::default();
+    let mut selinfo = Frame::default().with_align(Align::Right | Align::Inside);
+    selinfo.set_label_size(12);
+    selinfo.set_label_color(rgb(C_CAPTION));
     let help = btn("?  Shortcuts", "Keyboard shortcuts and quick start  (F1)", None);
     tr.fixed(&help, 104);
     tr.end();
@@ -7558,7 +7581,13 @@ Linux: needs PulseAudio or PipeWire. Use headphones to keep speaker sound out of
 Configure the chain in the Audio tab › Voice FX… (\"Save for live recording\").");
     let mut keys = CheckButton::default().with_label("Shortcuts");
     keys.set_tooltip("Show keyboard shortcuts (Ctrl / Alt / Win + a key) as captions in the video.\nOnly such combinations are recorded: typing, capital letters and passwords are never captured.\nOff by default.");
-    r.fixed(&mic, 240); r.fixed(&sys, 120); r.fixed(&live_fx, 126); r.fixed(&keys, 112);
+    divider(&mut r);
+    // v1.13.0: one-click recording presets
+    let mut preset = Choice::default();
+    preset.add_choice("Preset: custom|Tutorial|Bug report|Demo GIF|Narrated demo");
+    preset.set_value(0);
+    preset.set_tooltip("Set fps, quality, cursor, shortcuts, mic and half-res for a kind of recording in one click");
+    r.fixed(&mic, 240); r.fixed(&sys, 120); r.fixed(&live_fx, 126); r.fixed(&keys, 112); r.fixed(&preset, 170);
     end_page_row(&mut col, r, &mut pages[0]);
 
     // ---- Edit
@@ -7678,11 +7707,11 @@ Configure the chain in the Audio tab › Voice FX… (\"Save for live recording\
     col.end();
     win.end();
     win.make_resizable(true);
-    for mut c in [fps.clone(), quality.clone(), mic.clone(), track.clone(), speed.clone(), cam.clone(), ov_color.clone()] { c.set_color(rgb(C_CTRL)); c.set_label_size(13); c.set_text_size(13); }
+    for mut c in [fps.clone(), quality.clone(), mic.clone(), track.clone(), speed.clone(), cam.clone(), ov_color.clone(), preset.clone()] { c.set_color(rgb(C_CTRL)); c.set_label_size(13); c.set_text_size(13); }
     let ui = Ui { win, rec_full, rec_region, fps, quality, half, cursor, keys, mic, sys, open, save, exp_mkv, exp_mov, exp_mp4, exp_gif, exp_wav,
         preview, play, time, cut, ifreeze, fsecs, freeze_sel, undo, redo, narr, fitz, marker, track, mute, gain, shl, shr, newt, import,
         replace, remove, timeline, status, new, speed, speed_mute, speed_btn, find_dead, rm_dead, compact, comp, norm, meter,
-        cam, live_fx, voicefx, duck, tools, ov_color, ov_del, ov_text, ov_time, autozoom, effects, col: col.clone(), tabs, pages, help };
+        cam, live_fx, voicefx, duck, tools, ov_color, ov_del, ov_text, ov_time, autozoom, effects, col: col.clone(), tabs, pages, help, split, selinfo, preset };
     // Buttons should not steal Space/Enter (used as shortcuts).
     for mut b in [ui.rec_full.clone(), ui.rec_region.clone(), ui.open.clone(), ui.save.clone(), ui.exp_mkv.clone(), ui.exp_mov.clone(),
         ui.exp_mp4.clone(), ui.exp_gif.clone(), ui.exp_wav.clone(), ui.play.clone(), ui.cut.clone(), ui.ifreeze.clone(), ui.freeze_sel.clone(), ui.undo.clone(),
@@ -7739,6 +7768,26 @@ fn handle_key(a: &Shared, u: &Ui) -> bool {
     }
     // v1.12.0: dock tabs and help work even with no project open
     if k == Key::F1 { u.help.clone().do_callback(); return true; }
+    if ctrl && k == Key::from_char('k') { command_palette(a, u); return true; }
+    if ctrl && (k == Key::from_char('=') || k == Key::from_char('+') || k == Key::from_char('-') || k == Key::from_char('0')) {
+        let cur = app::screen_scale(0);
+        // the window needs >= 1000 logical px, so the largest usable scale depends on the screen
+        let phys_w = app::screen_size().0 as f32 * cur;
+        let max_sc = (phys_w / 1000.0).clamp(0.75, 2.0);
+        let sc = if k == Key::from_char('0') { 1.0 } else if k == Key::from_char('-') { cur - 0.125 } else { cur + 0.125 }.clamp(0.75, max_sc);
+        app::set_screen_scale(0, sc);
+        save_prefs_scale(sc);
+        {
+            // re-fit the main window to the (now differently sized) logical screen
+            let (lw, lh) = app::screen_size();
+            let mut w = u.win.clone();
+            let (nw, nh) = (w.w().min(lw as i32 - 10).max(1000.min(lw as i32)), w.h().min(lh as i32 - 60).max(620.min(lh as i32)));
+            w.resize(w.x().clamp(0, (lw as i32 - nw).max(0)), w.y().clamp(0, (lh as i32 - nh).max(0)), nw, nh);
+        }
+        a.borrow_mut().status = format!("Interface size {}%  (Ctrl +/-, Ctrl+0 resets)", (sc * 100.0).round());
+        u.win.clone().redraw();
+        return true;
+    }
     if ctrl { if let Some(d) = (1..=TAB_NAMES.len()).find(|&d| k == Key::from_char(char::from_digit(d as u32, 10).unwrap_or('1'))) { show_tab(u, d - 1); return true; } }
     let Ok(mut s) = a.try_borrow_mut() else { return false };
     if s.proj.is_none() || s.job.is_some() { return false; }
@@ -7802,7 +7851,386 @@ fn handle_key(a: &Shared, u: &Ui) -> bool {
     true
 }
 
+// ---- v1.13.0: project browser, command palette, presets, preferences ------------------
+
+/// (year, month, day, hour, minute, second) of a Unix time, UTC (H. Hinnant civil-from-days).
+fn civil_utc(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d, rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// Folder that holds the recordings (`~/Videos/ScreenReel`).
+fn rec_base() -> PathBuf {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from).map(|h| h.join("Videos").join(APP_NAME)).unwrap_or_else(|| PathBuf::from(APP_NAME))
+}
+
+/// Tiny preferences file (`key=value` lines): currently only the interface scale.
+fn prefs_path() -> Option<PathBuf> {
+    let base = if cfg!(windows) { std::env::var_os("APPDATA").map(PathBuf::from) }
+        else { std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))) };
+    base.map(|b| b.join("screenreel").join("prefs.txt"))
+}
+fn load_prefs_scale() -> Option<f32> {
+    let t = std::fs::read_to_string(prefs_path()?).ok()?;
+    let v: f32 = t.lines().find_map(|l| l.strip_prefix("scale="))?.trim().parse().ok()?;
+    (v.is_finite() && (0.75..=2.0).contains(&v)).then_some(v)
+}
+fn save_prefs_scale(sc: f32) {
+    let Some(p) = prefs_path() else { return };
+    if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, format!("scale={sc:.3}\n")).is_ok() { let _ = std::fs::rename(&tmp, &p); }
+}
+
+struct ProjInfo { dir: PathBuf, name: String, mtime: i64, w: u32, h: u32, fps: u32, frames: u32, thumb: Option<RgbImage> }
+
+/// First frame of a project as a small RGB thumbnail (None on any problem; never panics).
+fn project_thumb(dir: &Path, media: &str) -> Option<RgbImage> {
+    if !safe_file_name(media) { return None; }
+    let mut idx = [0u8; 12];
+    File::open(dir.join(format!("{media}.idx"))).ok()?.read_exact(&mut idx).ok()?;
+    let (off, len) = (u64::from_le_bytes(idx[..8].try_into().ok()?), u32::from_le_bytes(idx[8..].try_into().ok()?));
+    if len == 0 || len > MAX_JPEG { return None; }
+    let f = File::open(dir.join(format!("{media}.mjpg"))).ok()?;
+    let mut b = vec![0u8; len as usize];
+    read_at(&f, &mut b, off).ok()?;
+    let (rgb, w, h) = decode_jpeg_rgb(&b).ok()?;
+    let img = RgbImage::new(&rgb, w as i32, h as i32, fltk::enums::ColorDepth::Rgb8).ok()?;
+    let (tw, th) = fit(w as i32, h as i32, 224, 126);
+    Some(img.copy_sized(tw.max(1), th.max(1)))
+}
+
+/// All saved projects under the recordings folder (and the folder of the open project), newest first.
+fn scan_projects(extra: Option<PathBuf>) -> Vec<ProjInfo> {
+    let mut bases = vec![rec_base()];
+    if let Some(e) = extra { if !bases.contains(&e) { bases.push(e); } }
+    let mut found: Vec<(i64, PathBuf)> = Vec::new();
+    for b in &bases {
+        let Ok(rd) = std::fs::read_dir(b) else { continue };
+        for e in rd.flatten().take(2000) {
+            let d = e.path();
+            let Ok(m) = std::fs::metadata(d.join("project.txt")) else { continue };
+            if !d.is_dir() || !m.is_file() { continue; }
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+            found.push((t, d));
+        }
+    }
+    found.sort_by_key(|f| std::cmp::Reverse(f.0));
+    found.dedup_by(|a, b| a.1 == b.1);
+    found.truncate(120);
+    let mut out = Vec::new();
+    for (i, (t, dir)) in found.into_iter().enumerate() {
+        let mut head = Vec::new();
+        if File::open(dir.join("project.txt")).and_then(|f| f.take(8192).read_to_end(&mut head)).is_err() { continue; }
+        let head = String::from_utf8_lossy(&head);
+        let get = |k: &str| head.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(str::to_string);
+        if get("screenreel_project").as_deref() != Some("1") { continue; }
+        let num = |k: &str| get(k).and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        let media = get("media").unwrap_or_else(|| "frames".into());
+        let frames = std::fs::metadata(dir.join(format!("{media}.idx"))).map(|m| (m.len() / 12) as u32).unwrap_or(0);
+        // decoding is the slow part: only the newest 30 get a picture
+        let thumb = if i < 30 { project_thumb(&dir, &media) } else { None };
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        out.push(ProjInfo { dir, name, mtime: t, w: num("width"), h: num("height"), fps: num("fps"), frames, thumb });
+    }
+    out
+}
+
+enum Pick { Dir(PathBuf), Browse, Cancel }
+
+/// Thumbnail grid of earlier recordings. Click selects, double-click / Enter opens, wheel scrolls.
+fn project_browser(app: &Shared) -> Pick {
+    let cur_parent = app.borrow().proj.as_ref().and_then(|p| p.src.dir.parent().map(|d| d.to_path_buf()));
+    let items = std::rc::Rc::new(scan_projects(cur_parent));
+    if items.is_empty() { return Pick::Browse; }
+    const CW: i32 = 244;
+    const CH: i32 = 184;
+    let state = std::rc::Rc::new(std::cell::RefCell::new((None::<usize>, 0i32, 0u8))); // selected, scroll px, 0 open / 1 chosen / 2 browse
+    let mut win = Window::default().with_size(780, 560).with_label("Projects");
+    win.make_modal(true);
+    win.set_color(rgb(C_BG));
+    let mut col = Flex::default_fill().column();
+    col.set_margin(8);
+    col.set_pad(6);
+    let mut head = Frame::default().with_label(&format!("{} recordings in {}", items.len(), esc(&rec_base().to_string_lossy()))).with_align(Align::Left | Align::Inside);
+    head.set_label_color(rgb(C_CAPTION));
+    col.fixed(&head, 20);
+    let mut grid = Frame::default();
+    let mut br = Flex::default().row();
+    br.set_pad(6);
+    Frame::default();
+    let mut browse = btn("Browse files…", "Pick a project.txt anywhere on disk", None);
+    let mut openb = btn("Open", "Open the selected project  (Enter)", Some(C_ACCENT));
+    let mut cancel = btn("Cancel", "Esc", None);
+    br.fixed(&browse, 130); br.fixed(&openb, 90); br.fixed(&cancel, 90);
+    br.end();
+    col.fixed(&br, 32);
+    col.end();
+    win.end();
+    win.size_range(520, 360, 0, 0);
+    win.make_resizable(true);
+    {
+        let (st, it) = (state.clone(), items.clone());
+        grid.draw(move |f| {
+            draw::draw_rect_fill(f.x(), f.y(), f.w(), f.h(), rgb(C_FIELD));
+            draw::push_clip(f.x(), f.y(), f.w(), f.h());
+            let cols = ((f.w() - 8) / CW).max(1);
+            let (sel, scroll, _) = *st.borrow();
+            let (mx, my) = app::get_mouse();
+            let (wx, wy) = f.window().map(|w| (w.x_root(), w.y_root())).unwrap_or((0, 0));
+            for (i, p) in it.iter().enumerate() {
+                let (cx, cy) = (f.x() + 6 + (i as i32 % cols) * CW, f.y() + 6 + (i as i32 / cols) * CH - scroll);
+                if cy + CH < f.y() || cy > f.y() + f.h() { continue; }
+                let hot = mx - wx >= cx && mx - wx < cx + CW - 8 && my - wy >= cy && my - wy < cy + CH - 8;
+                draw::set_draw_color(if sel == Some(i) { rgb(C_ACCENT) } else if hot { Color::from_rgb(70, 75, 88) } else { rgb(C_PANEL) });
+                draw::draw_rounded_rectf(cx, cy, CW - 8, CH - 8, 8);
+                match &p.thumb {
+                    Some(t) => { let mut t = t.clone(); t.draw(cx + 8 + (224 - t.data_w()) / 2, cy + 8 + (126 - t.data_h()) / 2, t.data_w(), t.data_h()); }
+                    None => { draw::draw_rect_fill(cx + 8, cy + 8, 224, 126, Color::from_rgb(20, 22, 26)); draw::set_draw_color(rgb(C_CAPTION)); draw::set_font(Font::Helvetica, 12); draw::draw_text2("no preview", cx + 8, cy + 8, 224, 126, Align::Center); }
+                }
+                draw::set_draw_color(Color::White);
+                draw::set_font(Font::HelveticaBold, 12);
+                draw::draw_text2(&esc(&p.name), cx + 8, cy + 136, 224, 16, Align::Left | Align::Inside);
+                let (y, mo, d, hh, mm, _) = civil_utc(p.mtime);
+                let dur = p.frames / p.fps.max(1);
+                draw::set_draw_color(Color::from_rgb(190, 196, 208));
+                draw::set_font(Font::Helvetica, 11);
+                draw::draw_text2(&format!("{y:04}-{mo:02}-{d:02} {hh:02}:{mm:02} UTC · {}×{} · {}:{:02}", p.w, p.h, dur / 60, dur % 60), cx + 8, cy + 152, 224, 14, Align::Left | Align::Inside);
+            }
+            draw::pop_clip();
+        });
+        let (st, it) = (state.clone(), items.clone());
+        grid.handle(move |f, ev| {
+            let cols = ((f.w() - 8) / CW).max(1);
+            let rows = (it.len() as i32 + cols - 1) / cols;
+            let max_scroll = (rows * CH + 12 - f.h()).max(0);
+            match ev {
+                Event::Push => {
+                    let (mx, my) = (app::event_x() - f.x() - 6, app::event_y() - f.y() - 6 + st.borrow().1);
+                    let (c, r) = (mx.div_euclid(CW), my.div_euclid(CH));
+                    let i = (r * cols + c) as usize;
+                    let inside = mx >= 0 && my >= 0 && c < cols && mx % CW < CW - 8 && my % CH < CH - 8 && i < it.len();
+                    st.borrow_mut().0 = if inside { Some(i) } else { None };
+                    if inside && app::event_clicks() { st.borrow_mut().2 = 1; if let Some(mut w) = f.window() { w.hide(); } }
+                    f.redraw();
+                    true
+                }
+                Event::MouseWheel => { let mut s = st.borrow_mut(); s.1 = (s.1 + app::event_dy_value() * 40).clamp(0, max_scroll); drop(s); f.redraw(); true }
+                Event::Move | Event::Enter | Event::Leave => { f.redraw(); true }
+                _ => false,
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let mut w = win.clone();
+        openb.set_callback(move |_| { if st.borrow().0.is_some() { st.borrow_mut().2 = 1; w.hide(); } });
+        let (st, mut w) = (state.clone(), win.clone());
+        browse.set_callback(move |_| { st.borrow_mut().2 = 2; w.hide(); });
+        let mut w = win.clone();
+        cancel.set_callback(move |_| w.hide());
+        let (st, it) = (state.clone(), items.clone());
+        win.handle(move |w, ev| {
+            if ev == Event::KeyDown {
+                match app::event_key() {
+                    Key::Escape => { w.hide(); return true; }
+                    Key::Enter | Key::KPEnter => { if st.borrow().0.is_some() { st.borrow_mut().2 = 1; w.hide(); } return true; }
+                    Key::Left | Key::Right | Key::Up | Key::Down => {
+                        let cols = (((w.w() - 16) - 8) / CW).max(1) as usize;
+                        let cur = st.borrow().0.unwrap_or(0);
+                        let n = match app::event_key() { Key::Left => cur.saturating_sub(1), Key::Right => cur + 1, Key::Up => cur.saturating_sub(cols), _ => cur + cols };
+                        st.borrow_mut().0 = Some(n.min(it.len() - 1));
+                        w.redraw();
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            false
+        });
+    }
+    win.show();
+    while win.shown() { app::wait(); }
+    let (sel, _, how) = *state.borrow();
+    match (how, sel) { (1, Some(i)) => Pick::Dir(items[i].dir.clone()), (2, _) => Pick::Browse, _ => Pick::Cancel }
+}
+
+/// Open a project folder (shared by Open…, the browser and the palette).
+fn open_project_at(a: &Shared, u: &Ui, p: &Path) {
+    a.borrow_mut().set_playing(false);
+    match open_project(p) {
+        Ok(pr) => {
+            let msg = format!("Opened {}{}", pr.src.dir.display(), if pr.dirty { " (restored from autosave: Save to keep)" } else { "" });
+            let mut s = a.borrow_mut();
+            s.set_project(Some(pr), u.timeline.w());
+            s.status = msg;
+        }
+        Err(e) => alert(&format!("Open failed:\n{e}")),
+    }
+}
+
+enum Cmd { Btn(Button), Tab(usize), Tool(usize), Browser }
+
+/// Ctrl+K: type a few letters of any action and press Enter. Inactive actions are hidden.
+fn command_palette(a: &Shared, u: &Ui) {
+    let mut cmds: Vec<(String, Cmd)> = Vec::new();
+    let mut add = |n: &str, b: &Button| { if b.active() { cmds.push((n.to_string(), Cmd::Btn(b.clone()))); } };
+    add("Record screen", &u.rec_full); add("Record region", &u.rec_region);
+    add("Save project", &u.save); add("New project", &u.new);
+    add("Play / pause", &u.play); add("Undo", &u.undo); add("Redo", &u.redo);
+    add("Cut selection", &u.cut); add("Insert freeze", &u.ifreeze); add("Freeze selection", &u.freeze_sel);
+    add("Speed up selection", &u.speed_btn); add("Add or remove marker", &u.marker); add("Fit timeline", &u.fitz);
+    add("Find dead air", &u.find_dead); add("Remove dead air", &u.rm_dead); add("Compact project", &u.compact);
+    add("Narrate (re-record narration)", &u.narr); add("Opto compressor", &u.comp); add("Voice FX", &u.voicefx);
+    add("Normalize levels", &u.norm); add("Auto-duck", &u.duck); add("Auto zoom", &u.autozoom); add("Effects (cursor, rings, webcam, captions)", &u.effects);
+    add("Export MKV (instant)", &u.exp_mkv); add("Export MOV (lossless)", &u.exp_mov); add("Export MP4 (H.264)", &u.exp_mp4);
+    add("Export GIF / WebP", &u.exp_gif); add("Export WAV (audio mix)", &u.exp_wav);
+    add("Add audio track", &u.newt); add("Add audio file", &u.import);
+    cmds.push(("Open project (browser)".into(), Cmd::Browser));
+    for (i, n) in TOOL_NAMES.iter().enumerate() { if u.tools[i].active() { cmds.push((format!("Tool: {n}"), Cmd::Tool(i))); } }
+    for (i, n) in TAB_NAMES.iter().enumerate() { cmds.push((format!("Go to {n} tab"), Cmd::Tab(i))); }
+    cmds.push(("Keyboard shortcuts / help".into(), Cmd::Btn(u.help.clone())));
+
+    let mut win = Window::default().with_size(480, 340).with_label("Command palette");
+    win.make_modal(true);
+    win.set_color(rgb(C_BG));
+    let (sx, sy, sw, sh) = app::screen_xywh(0);
+    let main = &u.win;
+    win.set_pos((main.x() + (main.w() - 480) / 2).clamp(sx, (sx + sw - 480).max(sx)), (main.y() + 90).clamp(sy, (sy + sh - 340).max(sy)));
+    let mut input = Input::new(8, 8, 464, 30, "");
+    input.set_text_size(15);
+    input.set_color(rgb(C_FIELD));
+    input.set_trigger(CallbackTrigger::Changed);
+    let mut list = HoldBrowser::new(8, 44, 464, 288, "");
+    list.set_color(rgb(C_FIELD));
+    list.set_text_size(14);
+    win.end();
+    let names: Vec<String> = cmds.iter().map(|c| esc(&c.0)).collect();
+    // `shown[k]` = index into cmds of browser line k+1
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::<usize>::new()));
+    let fill = {
+        let (names, shown, list) = (names.clone(), shown.clone(), list.clone());
+        move |q: &str| {
+            let mut list = list.clone();
+            let q: Vec<char> = q.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect();
+            list.clear();
+            let mut v = shown.borrow_mut();
+            v.clear();
+            for (i, n) in names.iter().enumerate() {
+                // subsequence match: "xmp4" finds "Export MP4"
+                let mut it = n.to_lowercase().chars().collect::<Vec<_>>().into_iter();
+                if q.iter().all(|c| it.any(|x| x == *c)) { list.add(n); v.push(i); }
+            }
+            if !v.is_empty() { list.select(1); }
+        }
+    };
+    fill("");
+    {
+        let fill = fill.clone();
+        input.set_callback(move |i| fill(&i.value()));
+    }
+    let chosen = std::rc::Rc::new(std::cell::Cell::new(None::<usize>));
+    {
+        let (list2, shown2, chosen2) = (list.clone(), shown.clone(), chosen.clone());
+        win.handle(move |w, ev| {
+            let (list, shown, chosen) = (&list2, &shown2, &chosen2);
+            if ev == Event::KeyDown {
+                let mut l = list.clone();
+                match app::event_key() {
+                    Key::Escape => { w.hide(); return true; }
+                    Key::Enter | Key::KPEnter => { let v = l.value(); if v > 0 { chosen.set(shown.borrow().get(v as usize - 1).copied()); } w.hide(); return true; }
+                    Key::Down => { let v = (l.value() + 1).min(l.size()); if v > 0 { l.select(v); } return true; }
+                    Key::Up => { let v = (l.value() - 1).max(1); if l.size() > 0 { l.select(v); } return true; }
+                    _ => {}
+                }
+            }
+            false
+        });
+        let (shown, chosen) = (shown.clone(), chosen.clone());
+        let mut l = list.clone();
+        l.set_callback(move |l| {
+            if !app::event_clicks() { return; }
+            let v = l.value();
+            if v > 0 { chosen.set(shown.borrow().get(v as usize - 1).copied()); }
+            if let Some(mut w) = l.window() { w.hide(); }
+        });
+    }
+    win.show();
+    let _ = input.take_focus();
+    while win.shown() { app::wait(); }
+    let Some(i) = chosen.get() else { return };
+    match &cmds[i].1 {
+        Cmd::Btn(b) => { let mut b = b.clone(); if b.active() { b.do_callback(); } }
+        Cmd::Tab(t) => show_tab(u, *t),
+        Cmd::Tool(t) => { let mut b = u.tools[*t].clone(); b.set_value(true); b.do_callback(); refresh(a, u); }
+        Cmd::Browser => { let mut b = u.open.clone(); if b.active() { b.do_callback(); } }
+    }
+}
+
+/// Recording presets: (fps index, quality index, half-res, cursor, shortcuts, mic: 0 off / 1 default, system audio).
+fn apply_preset_values(i: i32) -> Option<(i32, i32, bool, bool, bool, i32, bool)> {
+    match i {
+        1 => Some((5, 2, false, true, true, 1, false)), // Tutorial
+        2 => Some((1, 1, false, true, true, 0, false)), // Bug report
+        3 => Some((1, 1, true, true, false, 0, false)), // Demo GIF
+        4 => Some((5, 1, false, true, false, 1, true)), // Narrated demo
+        _ => None,
+    }
+}
+
+fn apply_preset(ui: &Ui, i: i32) -> Option<&'static str> {
+    let (fps_i, q, half, cur, keys, mic, sys) = apply_preset_values(i)?;
+    let name = ["", "Tutorial: 30 fps, sharp text, shortcut captions, mic on", "Bug report: 15 fps, shortcut captions, no audio",
+        "Demo GIF: 15 fps, half-res (small files), no audio", "Narrated demo: 30 fps, mic and system audio"][i as usize];
+    let mut ui = ui.clone();
+    ui.fps.set_value(fps_i); ui.quality.set_value(q);
+    ui.half.set_checked(half); ui.cursor.set_checked(cur); ui.keys.set_checked(keys);
+    ui.mic.set_value(mic); ui.sys.set_checked(sys);
+    Some(name)
+}
+
 fn wire(app: &Shared, ui: &Ui) {
+    // v1.13.0: presets, timeline splitter
+    {
+        let (a, u) = (app.clone(), ui.clone());
+        let mut c = ui.preset.clone();
+        c.set_callback(move |c| {
+            if let Some(m) = apply_preset(&u, c.value()) { a.borrow_mut().status = format!("Preset applied. {m}"); refresh(&a, &u); }
+        });
+    }
+    {
+        let u = ui.clone();
+        let last = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut sp = ui.split.clone();
+        sp.handle(move |f, ev| match ev {
+            Event::Enter => { if let Some(mut w) = f.window() { w.set_cursor(Cursor::NS); } true }
+            Event::Leave => { if let Some(mut w) = f.window() { w.set_cursor(Cursor::Default); } true }
+            Event::Push => { last.set(app::event_y()); true }
+            Event::Drag => {
+                let dy = app::event_y() - last.get();
+                last.set(app::event_y());
+                // moving the bar up (dy < 0) grows the timeline; keep >= 150 px of preview
+                let h = (u.timeline.h() - dy).clamp(110, 560);
+                if dy != 0 && (dy > 0 || u.preview.h() + dy >= 150) {
+                    let (mut col, tl) = (u.col.clone(), u.timeline.clone());
+                    col.fixed(&tl, h);
+                    col.layout();
+                    u.win.clone().redraw(); // repaint every card at its new position (no ghosts)
+                }
+                true
+            }
+            _ => false,
+        });
+    }
     // v1.12.0: dock tabs + help
     for (i, mut b) in ui.tabs.clone().into_iter().enumerate() {
         let u = ui.clone();
@@ -7855,7 +8283,7 @@ fn wire(app: &Shared, ui: &Ui) {
                 draw::set_draw_color(rgb(C_CAPTION));
                 draw::set_font(Font::Helvetica, 14);
                 draw::draw_text2("Record your screen, trim it, annotate it, hide what is private, export anywhere.", f.x(), top - 64, f.w(), 22, Align::Center);
-                let items = [("● Record Screen", "Whole desktop, mic and system audio", C_REC), ("● Record Region", "Drag a rectangle to capture", C_REC), ("Open project…", "Continue an earlier recording", C_ACCENT)];
+                let items = [("● Record Screen", "Whole desktop, mic and system audio", C_REC), ("● Record Region", "Drag a rectangle to capture", C_REC), ("Open project…", "Browse earlier recordings with thumbnails", C_ACCENT)];
                 for (i, (t, sub, col)) in items.iter().enumerate() {
                     let (x, y, w, h) = cards[i];
                     let hot = cx >= x && cx < x + w && cy >= y && cy < y + h;
@@ -8017,18 +8445,13 @@ fn wire(app: &Shared, ui: &Ui) {
     });
     cb!(ui.open, |a, u| {
         if !may_close_project(a) { return; }
-        if let Some(p) = choose_file("Open ScreenReel project (project.txt)", "ScreenReel project\tproject.txt", None) {
-            a.borrow_mut().set_playing(false);
-            match open_project(&p) {
-                Ok(pr) => {
-                    let msg = format!("Opened {}{}", pr.src.dir.display(), if pr.dirty { " (restored from autosave: Save to keep)" } else { "" });
-                    let mut s = a.borrow_mut();
-                    s.set_project(Some(pr), u.timeline.w());
-                    s.status = msg;
-                }
-                Err(e) => alert(&format!("Open failed:\n{e}")),
-            }
-        }
+        // v1.13.0: thumbnail browser first; "Browse files…" (or no saved projects) falls back to the file dialog
+        let picked = match project_browser(a) {
+            Pick::Dir(d) => Some(d),
+            Pick::Browse => choose_file("Open ScreenReel project (project.txt)", "ScreenReel project\tproject.txt", None),
+            Pick::Cancel => None,
+        };
+        if let Some(p) = picked { open_project_at(a, u, &p); }
     });
     cb!(ui.save, |a, u| {
         let mut s = a.borrow_mut();
@@ -8156,7 +8579,19 @@ fn wire(app: &Shared, ui: &Ui) {
     {
         let (a, u) = (app.clone(), ui.clone());
         let mut w = ui.win.clone();
-        w.handle(move |_, ev| matches!(ev, Event::KeyDown | Event::Shortcut) && handle_key(&a, &u));
+        w.handle(move |_, ev| {
+            // v1.13.0: holding Ctrl shows the tab numbers (Ctrl+1..5)
+            let hint = |on: bool| {
+                for (i, b) in u.tabs.clone().iter_mut().enumerate() { b.set_label(&if on { format!("{} {}", i + 1, TAB_NAMES[i]) } else { TAB_NAMES[i].to_string() }); }
+            };
+            match ev {
+                Event::KeyDown if matches!(app::event_key(), Key::ControlL | Key::ControlR) => hint(true),
+                Event::KeyUp if matches!(app::event_key(), Key::ControlL | Key::ControlR) => hint(false),
+                Event::Unfocus | Event::Leave => hint(false),
+                _ => {}
+            }
+            matches!(ev, Event::KeyDown | Event::Shortcut) && handle_key(&a, &u)
+        });
         let a2 = app.clone();
         w.set_callback(move |w| {
             if app::event() != Event::Close { return; }
@@ -8828,6 +9263,18 @@ fn selftest(out: &Path, secs: f64, full: bool, sys: bool) -> Res<()> {
         println!("captions: chord rules, cut remap, 1.5 s badge window, hide switch ok");
     }
     let leftover_pal = |d: &Path| std::fs::read_dir(d).map(|r| r.flatten().any(|e| e.file_name().to_string_lossy().contains(".srpal.png"))).unwrap_or(false);
+    // v1.13.0: project browser helpers
+    {
+        assert_eq!(civil_utc(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil_utc(1797947107), (2026, 12, 22, 13, 45, 7), "civil_utc");
+        let t = project_thumb(&p2.src.dir, &p2.src.base).ok_or("project_thumb must decode the first frame")?;
+        assert!(t.data_w() > 0 && t.data_w() <= 224 && t.data_h() > 0 && t.data_h() <= 126, "thumbnail size {}x{}", t.data_w(), t.data_h());
+        assert!(project_thumb(&p2.src.dir, "../evil").is_none(), "unsafe media names are refused");
+        let ui_free = apply_preset_values(2);
+        assert_eq!(ui_free, Some((1, 1, false, true, true, 0, false)), "Bug report preset values");
+        assert!(apply_preset_values(0).is_none());
+        println!("browser: dates, thumbnail, preset table ok");
+    }
     // v1.11.1 AUDIT: redaction must follow the *picture*, not the clock. Property test: whatever
     // random cut / freeze / speed-up / insert-freeze sequence the user applies, every output frame
     // that shows a source frame which was covered by a redaction box at any point before the
@@ -9055,6 +9502,7 @@ fn main() {
     }
 
     let a = app::App::default().with_scheme(app::Scheme::Gtk);
+    if let Some(sc) = load_prefs_scale() { app::set_screen_scale(0, sc); } // v1.13.0
     let play = Arc::new(PlayShared::new());
     let (out, out_err) = match start_output(play.clone()) { Ok(s) => (Some(s), None), Err(e) => (None, Some(e)) };
     let app_state: Shared = std::rc::Rc::new(std::cell::RefCell::new(App {
