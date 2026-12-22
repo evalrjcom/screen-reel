@@ -1,5 +1,5 @@
-//! ScreenReel v1.14.0 — lightweight screen recorder + editor (Rust + FLTK)
-//! File: screenreel_v1.14.0.rs
+//! ScreenReel v1.15.0 — lightweight screen recorder + editor (Rust + FLTK)
+//! File: screenreel_v1.15.0.rs
 //!
 //! Design summary
 //! --------------
@@ -18,6 +18,12 @@
 //!
 //! Changelog
 //! ---------
+//! 1.15.0 Professional UI pass (painting only; behaviour unchanged). Vector icons, flat drop-downs,
+//!        checkboxes and gain slider, underline tabs, one corner radius, calmer palette with a
+//!        single primary export, rounded timeline clips, playhead handle, track name pills,
+//!        project facts and saved state in the status bar, quieter welcome cards.
+//!        Fixes: a button hovered during a theme switch kept the old colour; + Marker was
+//!        clickable with no project.
 //! 1.14.0 Light theme and mic level. Theme button / Ctrl+Shift+L / palette switches between the
 //!        dark and a light theme live (every widget, the timeline, meters and dialogs follow) and
 //!        remembers the choice in prefs.txt. The recording bar now shows the live microphone
@@ -153,8 +159,8 @@ use fltk::{
 };
 
 // Every in-file version reference derives from these two constants (bump together).
-const VERSION: &str = "1.14.0";
-const FILE_TAG: &str = "screenreel_v1.14.0";
+const VERSION: &str = "1.15.0";
+const FILE_TAG: &str = "screenreel_v1.15.0";
 const APP_NAME: &str = "ScreenReel";
 const AR: u32 = 48_000; // canonical project audio rate
 const FPS_CHOICES: [u32; 8] = [10, 15, 20, 24, 25, 30, 50, 60]; // all divide 48000 exactly
@@ -5526,8 +5532,8 @@ const SPEEDS: [u32; 7] = [125, 150, 200, 300, 400, 800, 1600];
 
 type Shared = std::rc::Rc<std::cell::RefCell<App>>;
 
-const RULER_H: i32 = 18;
-const VLANE_H: i32 = 28;
+const RULER_H: i32 = 22;
+const VLANE_H: i32 = 34;
 const FXLANE_H: i32 = 14; // v1.4.0: overlay/effects lane under the video lane
 
 /// 150 -> "1.5", 200 -> "2", 125 -> "1.25"
@@ -5546,7 +5552,7 @@ fn fmt_time(frames: u32, fps: u32) -> String {
 
 fn lane_h(app: &App, h: i32) -> i32 {
     let n = app.proj.as_ref().map(|p| p.edit.tracks.len()).unwrap_or(0) as i32;
-    if n == 0 { 0 } else { ((h - RULER_H - VLANE_H - FXLANE_H) / n).clamp(14, 48) }
+    if n == 0 { 0 } else { ((h - RULER_H - VLANE_H - FXLANE_H) / n).clamp(14, 76) }
 }
 
 fn x_to_frame(app: &App, tl: &Frame, x: i32) -> u32 {
@@ -5584,7 +5590,7 @@ fn draw_timeline(app: &mut App, tl: &Frame) {
         draw::set_draw_color(th((190, 190, 190), (52, 56, 66)));
         let lbl = fmt_time((t * fps as f64).round() as u32, fps);
         // v1.3.1 FIX: drop the ".cc" suffix by length, not a fixed byte offset (H:MM:SS labels)
-        draw::draw_text(if step >= 1.0 { &lbl[..lbl.len() - 3] } else { &lbl }, x + 3, y0 + 11);
+        draw::draw_text(if step >= 1.0 { &lbl[..lbl.len() - 3] } else { &lbl }, x + 4, y0 + 12);
     }
     // v1.5.0: chapter markers (flag + title in the ruler)
     draw::set_font(Font::HelveticaBold, 10);
@@ -5594,7 +5600,7 @@ fn draw_timeline(app: &mut App, tl: &Frame) {
         draw::set_draw_color(th((255, 196, 64), (176, 108, 0)));
         draw::draw_yxline(x, y0, y0 + h);
         draw::draw_rect_fill(x, y0, 6, 6, th((255, 196, 64), (176, 108, 0)));
-        draw::draw_text(&k.1, x + 9, y0 + 20);
+        draw::draw_text(&k.1, x + 9, y0 + 21);
     }
     // Selection band
     if let Some((a, b)) = app.sel {
@@ -5624,10 +5630,11 @@ fn draw_timeline(app: &mut App, tl: &Frame) {
             Seg::Hold { .. } => (Color::from_rgb(196, 132, 40), "FREEZE"),
             Seg::Fast { sp, .. } => { fast = format!("{}×", fmt_speed(*sp)); (Color::from_rgb(52, 150, 96), fast.as_str()) }
         };
-        draw::draw_rect_fill(xa, vy + 2, (xb - xa).max(1), VLANE_H - 4, col);
-        draw::set_draw_color(Color::from_rgb(20, 20, 20));
-        draw::draw_yxline(xa, vy + 2, vy + VLANE_H - 2);
-        if !txt.is_empty() && xb - xa > 46 { draw::set_draw_color(Color::White); draw::draw_text2(txt, xa, vy, xb - xa, VLANE_H, Align::Center); }
+        // v1.15.0: rounded clips with a 1 px gap between neighbours
+        draw::set_draw_color(col);
+        let cw = (xb - xa - 1).max(1);
+        if cw > 10 { draw::draw_rounded_rectf(xa, vy + 3, cw, VLANE_H - 6, 5); } else { draw::draw_rectf(xa, vy + 3, cw, VLANE_H - 6); }
+        if !txt.is_empty() && xb - xa > 46 { draw::set_font(Font::HelveticaBold, 11); draw::set_draw_color(Color::White); draw::draw_text2(txt, xa, vy, xb - xa, VLANE_H, Align::Center); }
         acc += s.len();
     }
     // v1.4.0: FX lane (overlays as bars; zooms blue, redaction grey, annotations in their colour)
@@ -5677,9 +5684,14 @@ fn draw_timeline(app: &mut App, tl: &Frame) {
             let (ya, yb) = (mid - (hi as f32 / 32768.0 * amp * t.gain.min(2.0)) as i32, mid - (lo as f32 / 32768.0 * amp * t.gain.min(2.0)) as i32);
             draw::draw_yxline(x0 + px, ya, yb.max(ya));
         }
-        draw::set_font(Font::Helvetica, 10);
-        draw::set_draw_color(th((230, 230, 230), (40, 44, 54)));
-        draw::draw_text(&esc(&format!("{}{}{}", i + 1, if t.muted { " [M] " } else { " " }, t.name)), x0 + 4, ly + 11);
+        // v1.15.0: track name on a pill so it stays readable over the waveform
+        draw::set_font(Font::HelveticaBold, 10);
+        let name = esc(&format!("{}  {}{}", i + 1, t.name, if t.muted { "  (muted)" } else { "" }));
+        let nw = draw::width(&name) as i32 + 12;
+        draw::set_draw_color(th((46, 49, 60), (222, 226, 236)));
+        draw::draw_rounded_rectf(x0 + 4, ly + 3, nw, 15, 4);
+        draw::set_draw_color(th((232, 234, 240), (40, 44, 54)));
+        draw::draw_text(&name, x0 + 10, ly + 14);
     }
     // Selection edges + playhead
     if let Some((a, b)) = app.sel {
@@ -5690,7 +5702,9 @@ fn draw_timeline(app: &mut App, tl: &Frame) {
     let px = fx(app.playhead as f64);
     draw::set_draw_color(Color::from_rgb(255, 70, 70));
     draw::draw_yxline(px, y0, y0 + h);
-    draw::draw_yxline(px + 1, y0, y0 + RULER_H);
+    draw::draw_yxline(px + 1, y0, y0 + h);
+    draw::draw_rounded_rectf(px - 5, y0, 12, 9, 3); // v1.15.0: grab-handle style playhead head
+    draw::draw_polygon(px - 5, y0 + 8, px + 7, y0 + 8, px + 1, y0 + 15);
     draw::pop_clip();
 }
 
@@ -6015,7 +6029,7 @@ The same chain can run live while you record (Record tab › Live voice FX).");
     }));
     let mut cancel = btn("Close", "", None); cancel.resize(16, 334, 90, 32);
     let mut live = btn("Save for live recording", "", None); live.resize(150, 334, 190, 32);
-    let mut apply = btn("Apply to track", "", Some(C_FX)); apply.resize(350, 334, 154, 32);
+    let mut apply = btn("Apply to track", "", None); apply.resize(350, 334, 154, 32);
     if ti.is_none() { apply.deactivate(); }
     let code = run_modal(&mut w, &mut [(cancel, 0), (live, 1), (apply, 2)]);
     if code == 0 { return; }
@@ -6072,7 +6086,7 @@ fn duck_dialog(app: &Shared, ui: &Ui) {
     thr.set_range(-60.0, -20.0); thr.set_step(1.0, 1); thr.set_value(-40.0);
     for c in [&mut duck, &mut voice] { c.set_color(rgb(c_panel())); }
     let mut cancel = btn("Cancel", "", None); cancel.resize(262, 254, 100, 32);
-    let mut ok = btn("Duck", "", Some(C_FX)); ok.resize(372, 254, 112, 32);
+    let mut ok = btn("Duck", "", None); ok.resize(372, 254, 112, 32);
     if run_modal(&mut w, &mut [(cancel, 0), (ok, 1)]) != 1 { return; }
     let (di, vi) = (duck.value().max(0) as usize, voice.value().max(0) as usize);
     if di == vi { alert("Choose two different tracks."); return; }
@@ -6295,7 +6309,7 @@ fn refresh(app: &Shared, ui: &Ui) {
     let fps = a.fps();
     let busy = a.job.is_some() || a.narr.is_some();
     for b in [&mut ui.cut, &mut ui.freeze_sel] { if has && a.sel.is_some() && !busy { b.activate() } else { b.deactivate() } }
-    for b in [&mut ui.save, &mut ui.ifreeze, &mut ui.play, &mut ui.newt, &mut ui.import, &mut ui.fitz] { if has && !busy { b.activate() } else { b.deactivate() } }
+    for b in [&mut ui.save, &mut ui.ifreeze, &mut ui.play, &mut ui.newt, &mut ui.import, &mut ui.fitz, &mut ui.marker] { if has && !busy { b.activate() } else { b.deactivate() } }
     for b in [&mut ui.exp_mkv, &mut ui.exp_wav] { if has && total > 0 && !busy { b.activate() } else { b.deactivate() } }
     // MOV/MP4 stay clickable without ffmpeg: the click explains how to get/locate it.
     for b in [&mut ui.exp_mov, &mut ui.exp_mp4, &mut ui.exp_gif] { if has && total > 0 && !busy { b.activate() } else { b.deactivate() } }
@@ -6320,7 +6334,7 @@ fn refresh(app: &Shared, ui: &Ui) {
     if cu && !busy { ui.undo.activate() } else { ui.undo.deactivate() }
     if cr && !busy { ui.redo.activate() } else { ui.redo.deactivate() }
     if has && a.job.is_none() { ui.narr.activate() } else { ui.narr.deactivate() }
-    ui.narr.set_label(if a.narr.is_some() { "■ Stop" } else { "● Narrate" });
+    ui.narr.set_label(if a.narr.is_some() { "       Stop" } else { "       Narrate" });
     let st = a.sel_track.is_some() && !busy;
     for b in [&mut ui.mute, &mut ui.shl, &mut ui.shr, &mut ui.replace, &mut ui.remove] { if st { b.activate() } else { b.deactivate() } }
     if st { ui.gain.activate() } else { ui.gain.deactivate() }
@@ -6340,7 +6354,7 @@ fn refresh(app: &Shared, ui: &Ui) {
         Some((x, y)) if y > x => format!("Selection {} s · {} frames", fmt_speed(((y - x) as u64 * 100 / fps.max(1) as u64) as u32), y - x),
         _ => String::new(),
     });
-    ui.play.set_label(if a.play.playing.load(Relaxed) { "|| Pause" } else { "▶ Play" });
+    ui.play.set_label(if a.play.playing.load(Relaxed) { "       Pause" } else { "       Play" });
     ui.time.set_label(&format!("{} / {}", fmt_time(a.playhead, fps), fmt_time(total, fps)));
     let dirty = a.proj.as_ref().map(|p| p.dirty).unwrap_or(false);
     let title = match &a.proj {
@@ -6531,8 +6545,10 @@ fn begin_recording(app: &Shared, ui: &Ui, region: Rect) {
             if silent { draw::set_draw_color(Color::from_rgb(255, 190, 90)); draw::set_font(Font::HelveticaBold, 11); draw::draw_text2("no mic signal", x, y, w, h, Align::Center); }
         });
     }
-    let mut pause = Button::default().with_label("|| Pause");
-    let mut stop = Button::default().with_label("■ Stop");
+    let mut pause = btn("       Pause", "", None);
+    icon(&mut pause, Icon::Play);
+    let mut stop = btn("       Stop", "", Some(C_REC));
+    icon(&mut stop, Icon::Play);
     row.fixed(&vu_frame, if ui.mic.value() >= 1 { 110 } else { 0 });
     row.fixed(&pause, 80);
     row.fixed(&stop, 70);
@@ -6550,7 +6566,7 @@ fn begin_recording(app: &Shared, ui: &Ui, region: Rect) {
         let a3 = app.clone();
         pause.set_callback(move |b| {
             let a = a3.borrow();
-            if let Some(r) = &a.rec { let p = r.sh.paused.toggle(); b.set_label(if p { "▶ Resume" } else { "|| Pause" }); }
+            if let Some(r) = &a.rec { let p = r.sh.paused.toggle(); b.set_label(if p { "       Resume" } else { "       Pause" }); }
         });
         let (a4, u4) = (app.clone(), ui.clone());
         win.set_callback(move |_| if app::event() == Event::Close { stop_recording(&a4, &u4) });
@@ -6724,7 +6740,7 @@ fn comp_dialog(app: &Shared, ui: &Ui) {
         let mut sl = HorValueSlider::new(116, y, 242, 28, None);
         sl.set_range(*lo, *hi); sl.set_step(*step, 1); sl.set_value(get(&st.borrow().params));
         sl.set_tooltip(tip);
-        sl.set_color(rgb(c_field())); sl.set_selection_color(rgb(C_FX)); sl.set_text_color(rgb(c_text())); sl.set_text_size(12);
+        sl.set_color(rgb(c_field())); sl.set_selection_color(rgb(C_ACCENT)); sl.set_text_color(rgb(c_text())); sl.set_text_size(12);
         sliders.push(sl);
     }
     let mut curve = Frame::new(384, 62, 240, 268, None);
@@ -6758,7 +6774,7 @@ fn comp_dialog(app: &Shared, ui: &Ui) {
             // threshold marker
             draw::set_draw_color(Color::from_rgb(110, 90, 60));
             draw::draw_yxline(px(p.threshold_db), y, y + ht);
-            draw::set_draw_color(rgb(C_FX));
+            draw::set_draw_color(rgb(C_ACCENT));
             draw::set_line_style(draw::LineStyle::Solid, 2);
             let mut last: Option<(i32, i32)> = None;
             let mut d = -60.0f32;
@@ -7077,7 +7093,7 @@ fn dead_dialog(fps: u32) -> Option<DeadCfg> {
     load(1);
     { let mut l = load.clone(); preset.set_callback(move |c| l(c.value().max(0) as usize)); }
     let mut cancel = btn("Cancel", "", None); cancel.resize(282, 254, 100, 32);
-    let mut ok = btn("Find", "", Some(C_FX)); ok.resize(392, 254, 112, 32);
+    let mut ok = btn("Find", "", None); ok.resize(392, 254, 112, 32);
     if run_modal(&mut w, &mut [(cancel, 0), (ok, 1)]) != 1 { return None; }
     Some(dead_cfg(secs.value(), pad.value(), db.value(), ign.is_checked(), fps))
 }
@@ -7120,7 +7136,7 @@ fn gif_dialog(secs: f64, webp_ok: bool) -> Option<GifCfg> {
     for (v, n) in WEBP_QUALITY.iter().zip(["Smaller file", "Balanced", "Best"]) { qc.add_choice(&format!("{n} ({v})")); }
     qc.set_color(rgb(c_panel())); qc.set_value(1);
     let mut cancel = btn("Cancel", "", None); cancel.resize(202, 240, 100, 32);
-    let mut ok = btn("Export", "", Some(C_FX)); ok.resize(312, 240, 112, 32);
+    let mut ok = btn("Export", "", None); ok.resize(312, 240, 112, 32);
     if run_modal(&mut w, &mut [(cancel, 0), (ok, 1)]) != 1 { return None; }
     Some(GifCfg {
         width: GIF_WIDTHS[wc.value().max(0) as usize % GIF_WIDTHS.len()], fps: GIF_FPS[fc.value().max(0) as usize % GIF_FPS.len()],
@@ -7370,7 +7386,7 @@ fn tick(app: &Shared, ui: &Ui) {
             }
             if let Some(n) = &a.narr { if f + 1 >= n.end { a.stop_narration(); need = true; } }
         } else if a.narr.is_some() { a.stop_narration(); need = true; }
-        if !playing && ui.play.label().starts_with("||") { need = true; }
+        if !playing && ui.play.label().contains("Pause") { need = true; }
     }
     // Output meter: instant attack, ~20 dB/s fall, 1.5 s peak hold (60 Hz tick)
     {
@@ -7408,18 +7424,18 @@ fn tick(app: &Shared, ui: &Ui) {
 // reserved for meaning: red = record, green = play, blue = export/apply, amber = FX.
 // v1.14.0: two palettes. D_* = dark (default), L_* = light. Code uses the c_*() functions, which
 // follow the live theme; `set_theme` recolours every existing widget by swapping palette values.
-const D_BG: (u8, u8, u8) = (34, 36, 41);
-const D_PANEL: (u8, u8, u8) = (44, 47, 54);
-const D_FIELD: (u8, u8, u8) = (24, 26, 30);
-const D_TEXT: (u8, u8, u8) = (226, 228, 232);
-const D_CAPTION: (u8, u8, u8) = (128, 136, 150);
-const D_CTRL: (u8, u8, u8) = (62, 66, 77); // control surface on a panel row
-const L_BG: (u8, u8, u8) = (238, 240, 245);
-const L_PANEL: (u8, u8, u8) = (224, 228, 236);
-const L_FIELD: (u8, u8, u8) = (255, 255, 255);
-const L_TEXT: (u8, u8, u8) = (28, 31, 38);
-const L_CAPTION: (u8, u8, u8) = (88, 96, 110);
-const L_CTRL: (u8, u8, u8) = (203, 209, 222);
+const D_BG: (u8, u8, u8) = (21, 22, 27);
+const D_PANEL: (u8, u8, u8) = (31, 33, 40);
+const D_FIELD: (u8, u8, u8) = (16, 17, 21);
+const D_TEXT: (u8, u8, u8) = (232, 234, 240);
+const D_CAPTION: (u8, u8, u8) = (136, 144, 160);
+const D_CTRL: (u8, u8, u8) = (46, 49, 60); // control surface on a panel row
+const L_BG: (u8, u8, u8) = (241, 242, 246);
+const L_PANEL: (u8, u8, u8) = (254, 254, 255);
+const L_FIELD: (u8, u8, u8) = (232, 235, 241);
+const L_TEXT: (u8, u8, u8) = (27, 30, 38);
+const L_CAPTION: (u8, u8, u8) = (96, 104, 120);
+const L_CTRL: (u8, u8, u8) = (228, 231, 239);
 static LIGHT: AtomicBool = AtomicBool::new(false);
 fn is_light() -> bool { LIGHT.load(Relaxed) }
 fn pal(d: (u8, u8, u8), l: (u8, u8, u8)) -> (u8, u8, u8) { if is_light() { l } else { d } }
@@ -7432,7 +7448,10 @@ fn c_ctrl() -> (u8, u8, u8) { pal(D_CTRL, L_CTRL) }
 /// One neutral colour that differs per theme (timeline, meters, dividers).
 fn th(d: (u8, u8, u8), l: (u8, u8, u8)) -> Color { let c = pal(d, l); Color::from_rgb(c.0, c.1, c.2) }
 type Rgb3 = (u8, u8, u8);
-const PAIRS: [(Rgb3, Rgb3); 6] = [(D_BG, L_BG), (D_PANEL, L_PANEL), (D_FIELD, L_FIELD), (D_TEXT, L_TEXT), (D_CAPTION, L_CAPTION), (D_CTRL, L_CTRL)];
+// v1.15.0: the hovered control colour is a pair too, so switching theme under the pointer works
+const D_HOVER: (u8, u8, u8) = (D_CTRL.0 + 22, D_CTRL.1 + 22, D_CTRL.2 + 22);
+const L_HOVER: (u8, u8, u8) = (L_CTRL.0 - 16, L_CTRL.1 - 16, L_CTRL.2 - 16);
+const PAIRS: [(Rgb3, Rgb3); 7] = [(D_HOVER, L_HOVER), (D_BG, L_BG), (D_PANEL, L_PANEL), (D_FIELD, L_FIELD), (D_TEXT, L_TEXT), (D_CAPTION, L_CAPTION), (D_CTRL, L_CTRL)];
 /// Map a widget colour from the old palette to the new one (anything else is left alone).
 fn remap(c: Color, to_light: bool) -> Color {
     for (d, l) in PAIRS {
@@ -7459,10 +7478,9 @@ fn set_theme(ui: &Ui, light: bool) {
     ui.win.clone().redraw();
     save_prefs();
 }
-const C_REC: (u8, u8, u8) = (170, 48, 48);
-const C_PLAY: (u8, u8, u8) = (40, 128, 76);
-const C_ACCENT: (u8, u8, u8) = (44, 96, 168);
-const C_FX: (u8, u8, u8) = (150, 104, 30);
+const C_REC: (u8, u8, u8) = (208, 54, 70);
+const C_PLAY: (u8, u8, u8) = (32, 142, 92);
+const C_ACCENT: (u8, u8, u8) = (76, 102, 224);
 
 fn rgb(c: (u8, u8, u8)) -> Color { Color::from_rgb(c.0, c.1, c.2) }
 
@@ -7470,13 +7488,146 @@ fn apply_theme() {
     app::background(c_bg().0, c_bg().1, c_bg().2);
     app::background2(c_field().0, c_field().1, c_field().2);
     app::foreground(c_text().0, c_text().1, c_text().2);
-    app::set_selection_color(70, 130, 220);
+    app::set_selection_color(C_ACCENT.0, C_ACCENT.1, C_ACCENT.2);
+    app::set_font_size(13);
+    app::set_frame_border_radius_max(7); // v1.15.0: one corner radius everywhere
+    app::set_visible_focus(false);
     app::redraw();
     app::set_inactive_color(pal((110, 114, 122), (150, 154, 162)).0, pal((110, 114, 122), (150, 154, 162)).1, pal((110, 114, 122), (150, 154, 162)).2);
     fltk::misc::Tooltip::set_color(Color::from_rgb(250, 246, 220));
     fltk::misc::Tooltip::set_text_color(Color::from_rgb(20, 20, 20));
     fltk::misc::Tooltip::set_font_size(12);
     fltk::misc::Tooltip::set_delay(0.5);
+}
+
+// ---- v1.15.0 UI kit: vector icons and flat controls -----------------------------------
+// Widgets keep their normal behaviour; only the painting is replaced. Every colour is read at
+// draw time, so the theme switch needs no extra bookkeeping. No icon fonts or image assets.
+
+#[derive(Clone, Copy)]
+enum Icon { New, Open, Save, Play, Undo, Redo, Cut, Marker, Fit, Theme, Help, Screen, Region, Mic }
+
+/// Paint a 14x14 icon with its top-left corner at (x, y) in colour `c`.
+fn draw_icon(k: Icon, x: i32, y: i32, c: Color) {
+    use draw::{draw_line as ln, draw_polygon as tri};
+    draw::set_draw_color(c);
+    draw::set_line_style(draw::LineStyle::Solid, 2);
+    match k {
+        Icon::New => { ln(x + 7, y + 2, x + 7, y + 12); ln(x + 2, y + 7, x + 12, y + 7); }
+        Icon::Open => { ln(x + 1, y + 12, x + 1, y + 3); ln(x + 1, y + 3, x + 5, y + 3); ln(x + 5, y + 3, x + 7, y + 5); ln(x + 7, y + 5, x + 13, y + 5); ln(x + 13, y + 5, x + 13, y + 12); ln(x + 13, y + 12, x + 1, y + 12); }
+        Icon::Save => { ln(x + 7, y + 1, x + 7, y + 9); ln(x + 3, y + 5, x + 7, y + 9); ln(x + 11, y + 5, x + 7, y + 9); ln(x + 2, y + 13, x + 12, y + 13); }
+        Icon::Play => tri(x + 3, y + 2, x + 3, y + 12, x + 12, y + 7),
+        Icon::Undo | Icon::Redo => {
+            let m = |v: i32| if matches!(k, Icon::Undo) { x + v } else { x + 14 - v };
+            ln(m(3), y + 5, m(10), y + 5); ln(m(10), y + 5, m(12), y + 7); ln(m(12), y + 7, m(12), y + 10); ln(m(12), y + 10, m(10), y + 12); ln(m(10), y + 12, m(6), y + 12);
+            tri(m(1), y + 5, m(5), y + 1, m(5), y + 9);
+        }
+        Icon::Cut => { ln(x + 3, y + 1, x + 10, y + 10); ln(x + 11, y + 1, x + 4, y + 10); draw::draw_arc(x, y + 9, 5, 5, 0.0, 360.0); draw::draw_arc(x + 9, y + 9, 5, 5, 0.0, 360.0); }
+        Icon::Marker => { ln(x + 3, y + 1, x + 3, y + 13); tri(x + 4, y + 2, x + 4, y + 9, x + 12, y + 5); }
+        Icon::Fit => { ln(x + 1, y + 2, x + 1, y + 12); ln(x + 13, y + 2, x + 13, y + 12); ln(x + 4, y + 7, x + 10, y + 7); tri(x + 3, y + 7, x + 6, y + 4, x + 6, y + 10); tri(x + 11, y + 7, x + 8, y + 4, x + 8, y + 10); }
+        Icon::Theme => { draw::draw_arc(x + 1, y + 1, 12, 12, 0.0, 360.0); draw::draw_pie(x + 1, y + 1, 12, 12, 90.0, 270.0); }
+        Icon::Help => { draw::draw_arc(x, y, 14, 14, 0.0, 360.0); draw::set_font(Font::HelveticaBold, 11); draw::draw_text2("?", x, y, 15, 14, Align::Center); }
+        Icon::Screen => { draw::draw_rect(x + 1, y + 2, 13, 9); ln(x + 4, y + 13, x + 10, y + 13); ln(x + 7, y + 11, x + 7, y + 13); }
+        Icon::Region => for (cx, cy, dx, dy) in [(1, 2, 1, 1), (13, 2, -1, 1), (1, 12, 1, -1), (13, 12, -1, -1)] { ln(x + cx, y + cy, x + cx + 4 * dx, y + cy); ln(x + cx, y + cy, x + cx, y + cy + 3 * dy); },
+        Icon::Mic => { draw::draw_rounded_rectf(x + 5, y + 1, 5, 8, 2); draw::draw_arc(x + 2, y + 2, 10, 10, 180.0, 360.0); ln(x + 7, y + 12, x + 7, y + 13); }
+    }
+    draw::set_line_style(draw::LineStyle::Solid, 0);
+}
+
+fn ink(active: bool, c: Color) -> Color { if active { c } else { th((100, 105, 118), (160, 165, 176)) } }
+
+/// Put an icon in front of a button's label (the label is prefixed with spaces that make room),
+/// or centre it when the label is empty. A "Pause"/"Stop" label swaps the glyph.
+fn icon(b: &mut Button, k: Icon) {
+    b.draw(move |b| {
+        let l = b.label();
+        let c = ink(b.active(), b.label_color());
+        draw::set_font(Font::Helvetica, b.label_size());
+        let tw = if l.is_empty() { 14 } else { draw::width(&l) as i32 };
+        let (x, y) = (b.x() + (b.w() - tw) / 2, b.y() + (b.h() - 14) / 2);
+        if l.contains("Pause") { draw::draw_rect_fill(x + 3, y + 2, 3, 11, c); draw::draw_rect_fill(x + 9, y + 2, 3, 11, c); }
+        else if l.contains("Stop") { draw::draw_rect_fill(x + 2, y + 2, 10, 10, c); }
+        else { draw_icon(k, x, y, c); }
+    });
+}
+
+/// Flat drop-down: field-coloured pill with a chevron instead of the bevelled system look.
+fn flat_choice(c: &Choice) {
+    let mut c = c.clone();
+    c.draw(|c| {
+        let (x, y, w, h) = (c.x(), c.y(), c.w(), c.h());
+        draw::draw_rect_fill(x, y, w, h, rgb(c_panel()));
+        draw::set_draw_color(rgb(c_ctrl()));
+        draw::draw_rounded_rectf(x, y, w, h, 7);
+        draw::push_clip(x + 6, y, (w - 24).max(0), h);
+        draw::set_font(Font::Helvetica, 13);
+        draw::set_draw_color(ink(c.active(), rgb(c_text())));
+        draw::draw_text2(&c.choice().unwrap_or_default(), x + 8, y, w + 200, h, Align::Left | Align::Inside);
+        draw::pop_clip();
+        draw::set_draw_color(ink(c.active(), rgb(c_caption())));
+        draw::set_line_style(draw::LineStyle::Solid, 2);
+        let (cx, cy) = (x + w - 12, y + h / 2);
+        draw::draw_line(cx - 4, cy - 2, cx, cy + 2);
+        draw::draw_line(cx, cy + 2, cx + 4, cy - 2);
+        draw::set_line_style(draw::LineStyle::Solid, 0);
+    });
+}
+
+/// Flat checkbox: rounded 16px box, accent fill and tick when on.
+fn flat_check(b: &CheckButton) {
+    let mut b = b.clone();
+    b.draw(|b| {
+        let (x, y, w, h) = (b.x(), b.y(), b.w(), b.h());
+        draw::draw_rect_fill(x, y, w, h, rgb(c_panel()));
+        let by = y + (h - 16) / 2;
+        draw::set_draw_color(if b.is_checked() { ink(b.active(), rgb(C_ACCENT)) } else { th((76, 81, 96), (176, 182, 196)) });
+        draw::draw_rounded_rectf(x + 2, by, 16, 16, 4);
+        if b.is_checked() {
+            draw::set_draw_color(Color::White);
+            draw::set_line_style(draw::LineStyle::Solid, 2);
+            draw::draw_line(x + 6, by + 8, x + 9, by + 11);
+            draw::draw_line(x + 9, by + 11, x + 14, by + 5);
+            draw::set_line_style(draw::LineStyle::Solid, 0);
+        } else {
+            draw::set_draw_color(rgb(c_field()));
+            draw::draw_rounded_rectf(x + 3, by + 1, 14, 14, 3);
+        }
+        draw::set_font(Font::Helvetica, 13);
+        draw::set_draw_color(ink(b.active(), rgb(c_text())));
+        draw::draw_text2(&b.label(), x + 24, y, w, h, Align::Left | Align::Inside);
+    });
+}
+
+/// Gain slider: thin track, accent fill up to the value, round knob.
+fn flat_slider(s: &HorNiceSlider) {
+    let mut s = s.clone();
+    s.draw(|s| {
+        let (x, y, w, h) = (s.x(), s.y(), s.w(), s.h());
+        draw::draw_rect_fill(x, y, w, h, rgb(c_panel()));
+        let span = (s.maximum() - s.minimum()).abs().max(1e-9);
+        let t = ((s.value() - s.minimum()) / span).clamp(0.0, 1.0);
+        let k = x + 7 + ((w - 14) as f64 * t) as i32;
+        draw::set_draw_color(rgb(c_ctrl()));
+        draw::draw_rounded_rectf(x + 2, y + h / 2 - 2, w - 4, 5, 2);
+        if k > x + 6 {
+            draw::set_draw_color(ink(s.active(), rgb(C_ACCENT)));
+            draw::draw_rounded_rectf(x + 2, y + h / 2 - 2, k - x, 5, 2);
+        }
+        draw::set_draw_color(ink(s.active(), th((232, 234, 240), (76, 102, 224))));
+        draw::draw_pie(k - 7, y + h / 2 - 7, 14, 14, 0.0, 360.0);
+    });
+}
+
+/// Dock tab: plain text with an accent underline on the selected page.
+fn flat_tab(b: &mut fltk::button::RadioButton) {
+    b.draw(|b| {
+        let (x, y, w, h, on) = (b.x(), b.y(), b.w(), b.h(), b.value());
+        draw::draw_rect_fill(x, y, w, h, rgb(c_bg()));
+        draw::set_font(if on { Font::HelveticaBold } else { Font::Helvetica }, 13);
+        draw::set_draw_color(rgb(if on { c_text() } else { c_caption() }));
+        draw::draw_text2(&b.label(), x, y, w, h - 2, Align::Center);
+        if on { draw::draw_rect_fill(x + 18, y + h - 3, w - 36, 3, rgb(C_ACCENT)); }
+    });
 }
 
 /// Button with fixed role colour and readable label.
@@ -7496,6 +7647,7 @@ fn btn(label: &str, tip: &str, role: Option<(u8, u8, u8)>) -> Button {
     b.set_down_frame(FrameType::RFlatBox);
     // base colour is remembered at Enter, so a theme change between hovers is picked up
     let base = std::cell::Cell::new(b.color());
+    let lit_light = std::cell::Cell::new(false);
     let lit = std::cell::Cell::new(false);
     b.handle(move |w, ev| {
         match ev {
@@ -7505,10 +7657,14 @@ fn btn(label: &str, tip: &str, role: Option<(u8, u8, u8)>) -> Button {
                 let d: i16 = if is_light() { -16 } else { 22 };
                 let f = |c: u8| (c as i16 + d).clamp(0, 255) as u8;
                 w.set_color(Color::from_rgb(f(r), f(g), f(bl)));
+                lit_light.set(is_light());
                 lit.set(true);
                 w.redraw();
             }
-            Event::Leave | Event::Hide | Event::Deactivate if lit.get() => { w.set_color(base.get()); lit.set(false); w.redraw(); }
+            Event::Leave | Event::Hide | Event::Deactivate if lit.get() => {
+                let c = if lit_light.get() == is_light() { base.get() } else { remap(base.get(), is_light()) };
+                w.set_color(c); lit.set(false); w.redraw();
+            }
             _ => {}
         }
         false
@@ -7593,26 +7749,28 @@ fn build_ui(app: &Shared) -> Ui {
 
     // Persistent card: project, transport, level meter, quick edit.
     let mut r = row();
-    let new = btn("New", "Close this project and start fresh  (Ctrl+N)", None);
-    let open = btn("Open…", "Open a project folder (project.txt)", None);
-    let save = btn("Save", "Save the project  (Ctrl+S)", None);
+    let mut new = btn("       New", "Close this project and start fresh  (Ctrl+N)", None);
+    let mut open = btn("       Open", "Open a project folder (project.txt)", None);
+    let mut save = btn("       Save", "Save the project  (Ctrl+S)", None);
     divider(&mut r);
-    let play = btn("▶ Play", "Play / pause  (Space). Double-tap Space: back to start", Some(C_PLAY));
+    let mut play = btn("       Play", "Play / pause  (Space). Double-tap Space: back to start", Some(C_PLAY));
     let mut time = Frame::default().with_label("00:00.00 / 00:00.00");
     time.set_frame(FrameType::RFlatBox);
     time.set_color(rgb(c_field()));
-    time.set_label_font(Font::Courier);
+    time.set_label_font(Font::CourierBold);
     time.set_label_size(14);
     let mut meter = Frame::default();
     meter.set_tooltip("Output level (peak, dBFS). Aim for speech peaks in the yellow zone.");
     divider(&mut r);
-    let undo = btn("Undo", "Undo  (Ctrl+Z)", None);
-    let redo = btn("Redo", "Redo  (Ctrl+Y)", None);
-    let cut = btn("Cut", "Delete the selection (ripple)  (Del, Ctrl+X)", None);
-    let marker = btn("+ Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
-    let fitz = btn("⇔ Fit", "Zoom the timeline to show everything", None);
-    r.fixed(&new, 58); r.fixed(&open, 72); r.fixed(&save, 58); r.fixed(&play, 88); r.fixed(&time, 152); r.fixed(&meter, 96);
-    r.fixed(&undo, 64); r.fixed(&redo, 64); r.fixed(&cut, 58); r.fixed(&marker, 84); r.fixed(&fitz, 62); // fits the 1000 px minimum window
+    let mut undo = btn("", "Undo  (Ctrl+Z)", None);
+    let mut redo = btn("", "Redo  (Ctrl+Y)", None);
+    let mut cut = btn("", "Delete the selection (ripple)  (Del, Ctrl+X)", None);
+    let mut marker = btn("       Marker", "Add or remove a chapter marker at the playhead  (M; Shift+M renames)", None);
+    let mut fitz = btn("       Fit", "Zoom the timeline to show everything", None);
+    for (b, k) in [(&mut new, Icon::New), (&mut open, Icon::Open), (&mut save, Icon::Save), (&mut play, Icon::Play), (&mut undo, Icon::Undo),
+        (&mut redo, Icon::Redo), (&mut cut, Icon::Cut), (&mut marker, Icon::Marker), (&mut fitz, Icon::Fit)] { icon(b, k); }
+    r.fixed(&new, 74); r.fixed(&open, 80); r.fixed(&save, 76); r.fixed(&play, 96); r.fixed(&time, 160); r.fixed(&meter, 96);
+    r.fixed(&undo, 38); r.fixed(&redo, 38); r.fixed(&cut, 38); r.fixed(&marker, 90); r.fixed(&fitz, 64); // fits the 1000 px minimum window
     end_row(&mut col, r);
 
     // Tab bar
@@ -7629,23 +7787,28 @@ fn build_ui(app: &Shared) -> Ui {
         b.set_label_size(13);
         b.set_label_font(Font::HelveticaBold);
         b.clear_visible_focus();
+        flat_tab(&mut b);
         tr.fixed(&b, 96);
         tabs.push(b);
     }
     let mut selinfo = Frame::default().with_align(Align::Right | Align::Inside);
     selinfo.set_label_size(12);
     selinfo.set_label_color(rgb(c_caption()));
-    let theme = btn("Theme", "Switch between the dark and light theme  (Ctrl+Shift+L)", None);
-    let help = btn("?  Shortcuts", "Keyboard shortcuts and quick start  (F1)", None);
-    tr.fixed(&theme, 64);
-    tr.fixed(&help, 104);
+    let mut theme = btn("       Theme", "Switch between the dark and light theme  (Ctrl+Shift+L)", None);
+    let mut help = btn("       Shortcuts", "Keyboard shortcuts and quick start  (F1)", None);
+    icon(&mut theme, Icon::Theme);
+    icon(&mut help, Icon::Help);
+    tr.fixed(&theme, 86);
+    tr.fixed(&help, 112);
     tr.end();
-    col.fixed(&tr, 26);
+    col.fixed(&tr, 30);
 
     // ---- Record
     let mut r = row();
-    let rec_full = btn("● Record Screen", "Record the whole screen (all monitors)", Some(C_REC));
-    let rec_region = btn("● Record Region", "Drag a rectangle to record part of the screen", Some(C_REC));
+    let mut rec_full = btn("       Record Screen", "Record the whole screen (all monitors)", Some(C_REC));
+    let mut rec_region = btn("       Record Region", "Drag a rectangle to record part of the screen", Some(C_REC));
+    icon(&mut rec_full, Icon::Screen);
+    icon(&mut rec_region, Icon::Region);
     let mut fps = Choice::default();
     for f in FPS_CHOICES { fps.add_choice(&format!("{f} fps")); }
     fps.set_value(5);
@@ -7666,8 +7829,8 @@ fn build_ui(app: &Shared) -> Ui {
     for (_, n) in &app.borrow().cams { cam.add_choice(&format!("Webcam: {}", esc(&n.replace(['/', '|', '&', '_', '\\'], " ")))); }
     cam.set_value(0);
     cam.set_tooltip("Also record a webcam for a picture-in-picture overlay (shape, size, blur: Annotate tab › Effects…)");
-    r.fixed(&rec_full, 140); r.fixed(&rec_region, 140); r.fixed(&fps, 76); r.fixed(&quality, 184);
-    r.fixed(&half, 86); r.fixed(&cursor, 78); r.fixed(&cam, 220);
+    r.fixed(&rec_full, 144); r.fixed(&rec_region, 144); r.fixed(&fps, 76); r.fixed(&quality, 176);
+    r.fixed(&half, 86); r.fixed(&cursor, 78); r.fixed(&cam, 216);
     end_page_row(&mut col, r, &mut pages[0]);
 
     let mut r = row();
@@ -7740,12 +7903,13 @@ Configure the chain in the Audio tab › Voice FX… (\"Save for live recording\
     end_page_row(&mut col, r, &mut pages[2]);
 
     let mut r = row();
-    let comp = btn("Opto compressor…", "Warm CL 1B-style optical compressor for the selected track (mic)", Some(C_FX));
-    let voicefx = btn("Voice FX…", "Noise reduction, gate, EQ, de-esser and compressor for the selected track (or for live recording)", Some(C_FX));
-    let norm = btn("Normalize levels…", "Bring every track to the same loudness (LUFS) with a -1 dBFS peak ceiling", Some(C_FX));
-    let duck = btn("Auto-duck…", "Lower system audio / music automatically while you speak", Some(C_FX));
+    let comp = btn("Opto compressor…", "Warm CL 1B-style optical compressor for the selected track (mic)", None);
+    let voicefx = btn("Voice FX…", "Noise reduction, gate, EQ, de-esser and compressor for the selected track (or for live recording)", None);
+    let norm = btn("Normalize levels…", "Bring every track to the same loudness (LUFS) with a -1 dBFS peak ceiling", None);
+    let duck = btn("Auto-duck…", "Lower system audio / music automatically while you speak", None);
     divider(&mut r);
-    let narr = btn("● Narrate", "Re-record narration over the selection (or from the playhead)", Some(C_REC));
+    let mut narr = btn("       Narrate", "Re-record narration over the selection (or from the playhead)", Some(C_REC));
+    icon(&mut narr, Icon::Mic);
     r.fixed(&comp, 150); r.fixed(&voicefx, 100); r.fixed(&norm, 150); r.fixed(&duck, 106); r.fixed(&narr, 110);
     end_page_row(&mut col, r, &mut pages[2]);
 
@@ -7789,10 +7953,10 @@ Configure the chain in the Audio tab › Voice FX… (\"Save for live recording\
     // ---- Export
     let mut r = row();
     let exp_mkv = btn("MKV · instant", "Matroska, no re-encode: exports at disk speed, zero quality loss", Some(C_ACCENT));
-    let exp_mov = btn("MOV · lossless", "QuickTime via ffmpeg -c copy (no re-encode). Needs ffmpeg.", Some(C_ACCENT));
-    let exp_mp4 = btn("MP4 · H.264", "H.264 + AAC for upload sites (re-encodes). Needs ffmpeg.", Some(C_ACCENT));
-    let exp_gif = btn("GIF / WebP", "Animated GIF or WebP of the selected range (or the whole timeline if nothing is selected). Max 60 s (GIF) or 120 s (WebP). Needs ffmpeg.", Some(C_ACCENT));
-    let exp_wav = btn("WAV · audio mix", "The stereo mix of all unmuted tracks", Some(C_ACCENT));
+    let exp_mov = btn("MOV · lossless", "QuickTime via ffmpeg -c copy (no re-encode). Needs ffmpeg.", None);
+    let exp_mp4 = btn("MP4 · H.264", "H.264 + AAC for upload sites (re-encodes). Needs ffmpeg.", None);
+    let exp_gif = btn("GIF / WebP", "Animated GIF or WebP of the selected range (or the whole timeline if nothing is selected). Max 60 s (GIF) or 120 s (WebP). Needs ffmpeg.", None);
+    let exp_wav = btn("WAV · audio mix", "The stereo mix of all unmuted tracks", None);
     r.fixed(&exp_mkv, 130); r.fixed(&exp_mov, 130); r.fixed(&exp_mp4, 124); r.fixed(&exp_gif, 124); r.fixed(&exp_wav, 140);
     end_page_row(&mut col, r, &mut pages[4]);
 
@@ -7823,6 +7987,16 @@ Configure the chain in the Audio tab › Voice FX… (\"Save for live recording\
         ui.import.clone(), ui.replace.clone(), ui.remove.clone(), ui.new.clone(), ui.speed_btn.clone(), ui.find_dead.clone(),
         ui.rm_dead.clone(), ui.compact.clone(), ui.comp.clone(), ui.norm.clone(), ui.voicefx.clone(), ui.duck.clone(),
         ui.ov_del.clone(), ui.ov_text.clone(), ui.ov_time.clone(), ui.autozoom.clone(), ui.effects.clone(), ui.help.clone(), ui.theme.clone()] { b.clear_visible_focus(); }
+    for c in [&ui.fps, &ui.quality, &ui.mic, &ui.track, &ui.speed, &ui.cam, &ui.ov_color, &ui.preset] { flat_choice(c); }
+    for c in [&ui.half, &ui.cursor, &ui.keys, &ui.sys, &ui.live_fx, &ui.speed_mute] { flat_check(c); }
+    {
+        let mut sp = ui.fsecs.clone();
+        sp.set_frame(FrameType::FlatBox);
+        sp.set_color(rgb(c_field()));
+        sp.set_text_size(13);
+        if let Some(g) = sp.as_base_widget().as_group() { for i in 0..g.children() { if let Some(mut c) = g.child(i) { c.set_frame(FrameType::FlatBox); } } }
+        flat_slider(&ui.gain);
+    }
     show_tab(&ui, 0);
     for mut b in ui.tools.clone() { b.clear_visible_focus(); }
     ui
@@ -8400,27 +8574,48 @@ fn wire(app: &Shared, ui: &Ui) {
                 draw::set_draw_color(rgb(D_CAPTION));
                 draw::set_font(Font::Helvetica, 14);
                 draw::draw_text2("Record your screen, trim it, annotate it, hide what is private, export anywhere.", f.x(), top - 64, f.w(), 22, Align::Center);
-                let items = [("● Record Screen", "Whole desktop, mic and system audio", C_REC), ("● Record Region", "Drag a rectangle to capture", C_REC), ("Open project…", "Browse earlier recordings with thumbnails", C_ACCENT)];
-                for (i, (t, sub, col)) in items.iter().enumerate() {
+                let items = [("Record Screen", "Full desktop with audio", C_REC, Icon::Screen), ("Record Region", "Drag a rectangle to capture", C_REC, Icon::Region), ("Open project", "Browse earlier recordings", C_ACCENT, Icon::Open)];
+                for (i, (t, sub, col, ic)) in items.iter().enumerate() {
                     let (x, y, w, h) = cards[i];
                     let hot = cx >= x && cx < x + w && cy >= y && cy < y + h;
-                    let k: u8 = if hot { 28 } else { 0 };
-                    draw::set_draw_color(Color::from_rgb((col.0 / 2).saturating_add(k), (col.1 / 2).saturating_add(k), (col.2 / 2).saturating_add(k)));
-                    draw::draw_rounded_rectf(x, y, w, h, 10);
-                    draw::set_draw_color(Color::from_rgb(col.0.saturating_add(k), col.1.saturating_add(k), col.2.saturating_add(k)));
-                    draw::draw_rounded_rect(x, y, w, h, 10);
-                    draw::set_draw_color(Color::White);
-                    draw::set_font(Font::HelveticaBold, 17);
-                    draw::draw_text2(t, x, y + 18, w, 26, Align::Center);
-                    draw::set_draw_color(Color::from_rgb(200, 205, 215));
-                    draw::set_font(Font::Helvetica, 12);
-                    draw::draw_text2(sub, x + 8, y + 52, w - 16, 34, Align::Center | Align::Wrap);
+                    // v1.15.0: quiet neutral cards; colour only on the icon badge and hover outline
+                    draw::set_draw_color(if hot { rgb(*col) } else { Color::from_rgb(52, 56, 68) });
+                    draw::draw_rounded_rectf(x, y, w, h, 7);
+                    draw::set_draw_color(if hot { Color::from_rgb(36, 39, 49) } else { Color::from_rgb(24, 26, 33) });
+                    draw::draw_rounded_rectf(x + 1, y + 1, w - 2, h - 2, 6);
+                    draw::set_draw_color(rgb(*col));
+                    draw::draw_pie(x + w / 2 - 15, y + 8, 30, 30, 0.0, 360.0);
+                    draw_icon(*ic, x + w / 2 - 7, y + 16, Color::White);
+                    draw::set_draw_color(rgb(D_TEXT));
+                    draw::set_font(Font::HelveticaBold, 14);
+                    draw::draw_text2(t, x, y + 42, w, 20, Align::Center);
+                    draw::set_draw_color(rgb(D_CAPTION));
+                    draw::set_font(Font::Helvetica, 11);
+                    draw::draw_text2(sub, x + 6, y + 64, w - 12, 22, Align::Center | Align::Wrap);
                 }
                 draw::set_draw_color(rgb(D_CAPTION));
                 draw::set_font(Font::Helvetica, 12);
                 draw::draw_text2("Space play/pause  ·  Del cut  ·  F insert freeze  ·  M marker  ·  Ctrl+Z undo  ·  Ctrl+1…5 switch tabs  ·  F1 all shortcuts",
                     f.x(), cards[0].1 + cards[0].3 + 28, f.w(), 20, Align::Center);
             }
+        });
+    }
+    // v1.15.0: status bar shows the project facts on the right
+    {
+        let a = app.clone();
+        let mut st = ui.status.clone();
+        st.draw(move |f| {
+            let Ok(a) = a.try_borrow() else { return };
+            let Some(p) = &a.proj else { return };
+            let n = p.edit.tracks.len();
+            let info = format!("{}×{}   ·   {} fps   ·   {} track{}   ·   {}", p.src.w, p.src.h, p.src.fps, n, if n == 1 { "" } else { "s" },
+                if p.dirty { "Unsaved changes" } else { "Saved" });
+            draw::set_font(Font::Helvetica, 11);
+            let w = draw::width(&info) as i32 + 24;
+            if w >= f.w() / 2 + 120 { return; }
+            draw::draw_rect_fill(f.x() + f.w() - w, f.y(), w, f.h(), rgb(c_field()));
+            draw::set_draw_color(if p.dirty { th((232, 180, 70), (160, 104, 0)) } else { rgb(c_caption()) });
+            draw::draw_text2(&info, f.x() + f.w() - w, f.y(), w - 10, f.h(), Align::Right | Align::Inside);
         });
     }
     // v1.4.0: preview mouse = annotation editing

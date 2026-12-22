@@ -1,12 +1,12 @@
-# ScreenReel v1.14.0 — User & Developer Guide
+# ScreenReel v1.15.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.14.0.rs` (single file, about 9,500 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.14.0.sh` |
-| CI | `.github/workflows/screenreel_v1.14.0.yml` |
+| Source | `screenreel_v1.15.0.rs` (single file, about 9,500 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.15.0.sh` |
+| CI | `.github/workflows/screenreel_v1.15.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -22,7 +22,7 @@ ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written 
 | Visual timeline | Ruler, video lane (blue = recorded, orange = FREEZE, green = sped up, labelled "2×" etc.) and one waveform lane per audio track. Includes selection, playhead, zoom and scroll. Dead-air candidates show in red. |
 | Cut | Ripple-deletes the selection from the video and from every audio track. |
 | Insert freeze | Holds the frame under the playhead for N seconds. Tracks get matching silence, which you can narrate over. |
-| Chapter markers (v1.5.0) | **M** (or the + Marker button) adds a chapter at the playhead; **M** again on the same spot removes it; **Shift+M** renames it. Markers show as gold flags in the ruler, move with cuts, freezes and speed-ups, are saved in the project and are exported as chapters (see Export). |
+| Chapter markers (v1.5.0) | **M** (or the Marker button) adds a chapter at the playhead; **M** again on the same spot removes it; **Shift+M** renames it. Markers show as gold flags in the ruler, move with cuts, freezes and speed-ups, are saved in the project and are exported as chapters (see Export). |
 | Freeze selection | Holds the first frame of the selection across the whole range. Audio keeps playing. |
 | Opto compressor | Warm, CL 1B-style optical compressor for the mic (or any track). It has presets, a live transfer curve and A/B audition on the video before you apply. |
 | Normalize levels | Brings every track to the same loudness (ITU-R BS.1770 LUFS, e.g. −16 LUFS for voice). A look-ahead limiter keeps peaks under −1 dBFS. |
@@ -58,9 +58,9 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.14.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.14.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.15.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.15.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** on the **Record** tab, and a microphone on its second row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
-3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
+3. Click **Record Screen**, or **Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
 5. Click **■ Stop**. The recording opens in the editor and is already saved as a project in `~/Videos/ScreenReel/rec_YYYYMMDD_HHMMSS/` (`%USERPROFILE%\Videos\ScreenReel\…` on Windows; the timestamp is in UTC).
 6. Edit, then click **MKV · instant** (**Export** tab). For speech, run **Opto compressor…** on the mic track and **Normalize levels…** before exporting.
@@ -108,10 +108,10 @@ A persistent card sits under the video preview, with a tab bar below it. The pre
 
 | Where | Contains |
 |---|---|
-| **Always visible** (Ctrl+K: command palette) | New, Open…, Save, ▶ Play, time, level meter, Undo, Redo, Cut, + Marker, ⇔ Fit |
-| **Record** tab | ● Record Screen, ● Record Region, fps, quality, Half-res, Cursor, Webcam; mic, System audio, Live voice FX, Shortcuts |
+| **Always visible** (Ctrl+K: command palette) | New, Open…, Save, Play, time, level meter, Undo, Redo, Cut (icons), Marker, Fit |
+| **Record** tab | Record Screen, Record Region, fps, quality, Half-res, Cursor, Webcam; mic, System audio, Live voice FX, Shortcuts |
 | **Edit** tab | Insert freeze (+ seconds), Freeze selection, Speed (picker, Mute audio, » Speed up selection); Find dead air…, Remove dead air, Compact… |
-| **Audio** tab | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove; **Opto compressor…**, **Voice FX…**, **Normalize levels…**, **Auto-duck…**, ● Narrate |
+| **Audio** tab | track picker, Mute, gain, ±1 frame nudge, + Track, + Audio file…, Swap…, × Remove; **Opto compressor…**, **Voice FX…**, **Normalize levels…**, **Auto-duck…**, Narrate |
 | **Annotate** tab | tools (Select, Text, Arrow, Blur, Pixelate, Black out, Step, Zoom), colour; Delete, Edit text…, Time = selection, **Auto zoom**, **Effects…** |
 | **Export** tab | MKV · instant, MOV · lossless, MP4 · H.264, GIF / WebP, WAV · audio mix |
 
@@ -126,7 +126,7 @@ Colour carries meaning: red records, green plays, blue exports or applies, amber
 | Click a waveform lane | Selects that track. |
 | Mouse wheel | Zooms around the pointer. |
 | Shift+wheel or horizontal wheel | Scrolls. |
-| **⇔ Fit** | Shows the whole timeline. |
+| **Fit** | Shows the whole timeline. |
 
 ### Shortcuts
 
@@ -213,7 +213,7 @@ If the camera can't be opened, recording continues without it and the status lin
 
 1. Select the track to record into. If no track is selected, a new mono **Narration N** track is created. **+ Track** also makes one.
 2. Optionally drag-select a range.
-3. Click **● Narrate**. The video plays from the start of the range while the mic records. The track being replaced is muted during the take.
+3. Click **Narrate**. The video plays from the start of the range while the mic records. The track being replaced is muted during the take.
 4. The take stops at the end of the range, or when you click again or press Space. With a selection, any part of the range you didn't record over becomes silence, so no old take is left behind.
 
 To sync narration, **◀ 1f / 1f ▶** shifts the selected track by one video frame.
@@ -688,6 +688,13 @@ Record tab › **Shortcuts** is **off by default**. When it is on, ScreenReel no
 Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym of the key must be one of the list above); a project recovered after a crash has no captions (they are kept in memory until Stop); a caption is shown for 1.5 s and a newer one replaces an older one.
 
 ## 9. Changelog
+
+**1.15.0** (2026-12-21), professional UI pass:
+- Icons on the toolbar, record buttons and recording bar. Undo, Redo and Cut are icon-only (hover for the name and shortcut)
+- Flat drop-downs, checkboxes and gain slider; underlined tabs; one accent colour; only **MKV · instant** is highlighted on the Export tab
+- Timeline: rounded clips, playhead handle, track names on labels, taller lanes
+- Status bar shows size, frame rate, track count and Saved / Unsaved changes
+- Fixed: a button under the pointer kept the old colour after a theme switch; **+ Marker** was clickable with no project
 
 **1.14.0** (2026-12-22), light theme and mic level:
 - New: **light theme**. Click **Theme** (next to ? Shortcuts), press **Ctrl+Shift+L**, or use the command palette. The whole window, timeline, meters and dialogs switch at once, no restart. The choice is remembered in `prefs.txt` next to the interface size. The video preview stays black in both themes because it is the picture itself

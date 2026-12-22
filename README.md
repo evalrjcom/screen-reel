@@ -1,10 +1,11 @@
-# screen-reel — ScreenReel v1.14.0
+# screen-reel — ScreenReel v1.15.0
 
 A lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 - Records the full screen or a region, with the mouse cursor, the microphone and, optionally, system audio (what the computer plays) on its own track.
 - A visual timeline lets you cut, insert freezes, freeze a selection, speed up a range (pitch-preserving audio), and re-record narration over any part.
 - Mic polish: a warm CL 1B-style opto compressor and one-click loudness normalization (LUFS) so every track sits at the same level.
+- **v1.15.0 (professional UI):** icons, flat controls, cleaner timeline, project facts in the status bar.
 - **v1.14.0 (theme + mic):** light / dark theme (Theme button, Ctrl+Shift+L, remembered) and a live microphone level with a "no mic signal" warning on the recording bar.
 - **v1.13.0 (workflow):** project browser with thumbnails, Ctrl+K command palette, recording presets, resizable timeline, interface size Ctrl +/-.
 - **v1.12.0 (new look):** tabbed dock (Record / Edit / Audio / Annotate / Export), clickable welcome screen, hover buttons, F1 help, a bigger preview and timeline.
@@ -23,12 +24,12 @@ A lightweight, ScreenPal-style screen recorder and editor written in Rust and FL
 - Video is stored as MJPEG, so edits, audio-track swaps and MKV export never re-encode the video. Nothing is lost in quality, and export runs at disk speed.
 - Exports to MKV (instant), MOV (lossless remux), MP4 (H.264, GPU-accelerated when available) or an animated GIF/WebP of a selected range. MOV, MP4, GIF and WebP need ffmpeg, which is found automatically in common install locations or can be located once from the app.
 
-📖 Full user and developer guide: [README_screenreel_v1.14.0.md](README_screenreel_v1.14.0.md)
+📖 Full user and developer guide: [README_screenreel_v1.15.0.md](README_screenreel_v1.15.0.md)
 
 ```sh
-./build_screenreel_v1.14.0.sh native         # portable glibc build
-./build_screenreel_v1.14.0.sh linux-static   # fully static musl build (podman/docker)
-./build_screenreel_v1.14.0.sh windows        # static .exe (mingw-w64 cross)
+./build_screenreel_v1.15.0.sh native         # portable glibc build
+./build_screenreel_v1.15.0.sh linux-static   # fully static musl build (podman/docker)
+./build_screenreel_v1.15.0.sh windows        # static .exe (mingw-w64 cross)
 ```
 
 CI (`.github/workflows/screenreel_v1.4.1.yml`) builds the static Linux binary and the Windows `.exe`. Pushing a `v*` tag publishes them as a GitHub release.
