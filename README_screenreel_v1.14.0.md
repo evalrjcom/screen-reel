@@ -1,12 +1,12 @@
-# ScreenReel v1.13.0 — User & Developer Guide
+# ScreenReel v1.14.0 — User & Developer Guide
 
 ScreenReel is a lightweight, ScreenPal-style screen recorder and editor written in Rust and FLTK. It builds as a single binary for Linux and Windows.
 
 | | |
 |---|---|
-| Source | `screenreel_v1.13.0.rs` (single file, about 9,300 lines) plus `assets/` (embedded font) |
-| Build helper | `build_screenreel_v1.13.0.sh` |
-| CI | `.github/workflows/screenreel_v1.13.0.yml` |
+| Source | `screenreel_v1.14.0.rs` (single file, about 9,500 lines) plus `assets/` (embedded font) |
+| Build helper | `build_screenreel_v1.14.0.sh` |
+| CI | `.github/workflows/screenreel_v1.14.0.yml` |
 | Binary size | about 6.5 MB (Linux, stripped, LTO; the noise-reduction model and the annotation font account for most of the growth since v1.3) |
 
 ---
@@ -58,7 +58,7 @@ Audio is 48 kHz 16-bit PCM throughout. Mixing tracks for export is plain sample 
 
 ## 2. Quick start
 
-1. Run the binary (`screenreel_v1.13.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.13.0-windows-x86_64.exe`).
+1. Run the binary (`screenreel_v1.14.0-linux-x86_64-static`, `...-glibc`, or `screenreel_v1.14.0-windows-x86_64.exe`).
 2. Pick an fps, a quality and (optionally) a **Webcam** on the **Record** tab, and a microphone on its second row. Tick **System audio** to also record what the computer plays, and **Live voice FX** to clean up the mic as you record.
 3. Click **● Record Screen**, or **● Record Region** and drag a rectangle (Esc or right-click cancels).
 4. After a 3-2-1 countdown, a small **REC** bar shows elapsed time with **|| Pause** and **■ Stop**.
@@ -689,13 +689,19 @@ Limits: only Latin-letter layouts are recognised on Linux (the unshifted keysym 
 
 ## 9. Changelog
 
+**1.14.0** (2026-12-22), light theme and mic level:
+- New: **light theme**. Click **Theme** (next to ? Shortcuts), press **Ctrl+Shift+L**, or use the command palette. The whole window, timeline, meters and dialogs switch at once, no restart. The choice is remembered in `prefs.txt` next to the interface size. The video preview stays black in both themes because it is the picture itself
+- New: **mic level on the recording bar**: a live meter (green, yellow, red, with a peak-hold tick) shows what is being recorded after live voice FX. If the mic stays silent for 6 seconds the meter shows **no mic signal**, so a wrong or muted mic is caught while you can still fix it. Hidden when Mic is off; pausing resets the warning
+- Still not done: offline auto-captions (needs a speech model download) and auto-redact of emails and keys (needs OCR)
+- `--selftest`: mic peak measurement (0.5 and silence) and the theme colour remap
+
 **1.13.0** (2026-12-22), workflow upgrade:
 - New: **project browser**. **Open…** (and the welcome card) shows a grid of your earlier recordings with a thumbnail, name, date, size and length. Click to select, double-click or Enter to open, arrow keys move, the wheel scrolls. **Browse files…** keeps the old file dialog; with no saved recordings Open… goes straight to it
 - New: **command palette** (**Ctrl+K**): type a few letters in any order ("xmp" finds "Export MP4"), arrows and Enter run it. Actions that are unavailable right now are not listed
 - New: **recording presets** on the Record tab: Tutorial (30 fps, sharp text, shortcut captions, mic), Bug report (15 fps, captions, no audio), Demo GIF (15 fps, half-res, no audio), Narrated demo (30 fps, mic and system audio)
 - New: drag the **dotted bar above the controls** to resize the timeline; the selection length ("Selection 0.7 s · 21 frames") shows next to the tabs; hold **Ctrl** to see the tab numbers
 - New: **interface size**: Ctrl + / Ctrl - / Ctrl+0 (75% to 200%, limited so the window still fits the screen); remembered in `prefs.txt` (`~/.config/screenreel/` or `%APPDATA%\screenreel\`)
-- Not done in this release: a light theme (colours are fixed constants across drawing code), offline auto-captions (needs a speech model download), auto-redact of emails and keys (needs OCR), a mic level on the REC bar (needs plumbing through the recorder)
+- Not done in this release: offline auto-captions (needs a speech model download), auto-redact of emails and keys (needs OCR)
 - `--selftest`: dates, project thumbnail, unsafe media names, preset table
 
 **1.12.0** (2026-12-21), UI/UX redesign:
